@@ -21,7 +21,6 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -76,7 +75,7 @@ VSVersionInfo(
       StringStruct('FileDescription', 'st-rotator 多账户多 Key 轮换工具'),
       StringStruct('FileVersion', '{version}'),
       StringStruct('InternalName', 'st-rotator'),
-      StringStruct('LegalCopyright', 'MIT License'),
+      StringStruct('LegalCopyright', 'MITNC-1.0 (MIT + NO CLAUDE)'),
       StringStruct('OriginalFilename', '{exe_name}'),
       StringStruct('ProductName', 'st-rotator'),
       StringStruct('ProductVersion', '{version}'),
@@ -120,33 +119,29 @@ def make_release_exe(version: str) -> Path:
 
 
 def make_source_zip(version: str) -> Path:
-    """打源码包（排除构建产物、虚拟环境、本地配置）。
+    """从已提交的 ``HEAD`` 打源码包。
 
-    用 ``git archive`` 更省事，但要求工作区干净且 git 可用；这里手写过滤规则，
-    保证「改了没提交也能出包」——发布前临时改 README 的场景很常见。
+    只收录 Git 跟踪的文件，避免把工作区里未跟踪的本地配置、私钥、账号表
+    或构建产物打进发布包。发布前请先提交版本号，再运行构建脚本。
     """
     RELEASE.mkdir(parents=True, exist_ok=True)
     target = RELEASE / f"st-rotator-{version}-source.zip"
-    skip_dirs = {
-        ".git", ".buildenv", ".venv", "dist", "build", "release",
-        "__pycache__", ".tray-icons", ".idea", ".vscode",
-    }
-    skip_files = {
-        "config.json", "rotator.log", "subkeys.json", ".tray-token",
-        "python-path.txt", "st-rotator.ico", "version_info.txt",
-    }
-    skip_suffix = (".pyc", ".pyo", ".lnk", ".spec.bak", ".qoder.site")
     prefix = f"st-rotator-{version}"
-
-    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for path in sorted(ROOT.rglob("*")):
-            rel = path.relative_to(ROOT)
-            if any(part in skip_dirs for part in rel.parts):
-                continue
-            if not path.is_file() or path.name in skip_files or path.name.endswith(skip_suffix):
-                continue
-            # 构建时生成的图标属于「产物」，源码包不留；spec 会在构建时重新生成
-            zf.write(path, f"{prefix}/{rel.as_posix()}")
+    try:
+        subprocess.run(
+            [
+                "git", "archive", "--format=zip",
+                f"--prefix={prefix}/",
+                "-o", str(target), "HEAD",
+            ],
+            check=True,
+            cwd=str(ROOT),
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(
+            "打源码包失败：请先提交本次发布改动，并确保 git 可用。"
+            f"（{type(exc).__name__}: {exc}）"
+        ) from exc
     return target
 
 

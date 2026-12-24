@@ -12,9 +12,9 @@
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)](#)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](#)
-[![Release](https://img.shields.io/badge/release-v3.1.0-blue.svg)](https://github.com/Phoeky/st-rotator/releases/tag/v3.1.0)
+[![Release](https://img.shields.io/badge/release-v4.0.0-blue.svg)](https://github.com/Phoeky/st-rotator/releases/tag/v4.0.0)
 
-> 📦 **Windows 用户**：[下载 `st-rotator-3.1.0-win64.exe`](https://github.com/Phoeky/st-rotator/releases/download/v3.1.0/st-rotator-3.1.0-win64.exe) —— 单个 exe 直接运行，无需解压，无需安装 Python、无需先配 Key。
+> 📦 **Windows 用户**：[下载 `st-rotator-4.0.0-win64.exe`](https://github.com/Phoeky/st-rotator/releases/download/v4.0.0/st-rotator-4.0.0-win64.exe) —— 单个 exe 直接运行，无需解压，无需安装 Python、无需先配 Key。
 
 ![控制台](docs/console.png)
 
@@ -78,11 +78,11 @@ OpenAI 聊天入口（含 Python 客户端、默认模型与流式请求）按�
 
 ### Windows 免安装（推荐）
 
-从 [Releases](https://github.com/Phoeky/st-rotator/releases/tag/v3.1.0) 下载 **[`st-rotator-3.1.0-win64.exe`](https://github.com/Phoeky/st-rotator/releases/download/v3.1.0/st-rotator-3.1.0-win64.exe)**，放到**有写权限**的目录直接双击即可，**不需要安装 Python**：
+从 [Releases](https://github.com/Phoeky/st-rotator/releases/tag/v4.0.0) 下载 **[`st-rotator-4.0.0-win64.exe`](https://github.com/Phoeky/st-rotator/releases/download/v4.0.0/st-rotator-4.0.0-win64.exe)**，放到**有写权限**的目录直接双击即可，**不需要安装 Python**：
 
 | 文件 | 用途 |
 |---|---|
-| `st-rotator-3.1.0-win64.exe` | 唯一的 exe（约 9 MB）。双击 = 托盘 + 网关 + 自动打开控制台；带子命令 = 命令行工具。示例配置见仓库里的 `config.example.json`，文档见本 README |
+| `st-rotator-4.0.0-win64.exe` | 唯一的 exe（约 9 MB）。双击 = 托盘 + 网关 + 自动打开控制台；带子命令 = 命令行工具。示例配置见仓库里的 `config.example.json`，文档见本 README |
 
 > ⚠️ **不要解压到 `C:\Program Files`**：程序运行时会往 **exe 同目录**写 `config.json`、`rotator.log`、`subkeys.json`、`.tray-token`、`.tray-icons/`，放到无写权限的目录会失败。
 
@@ -274,7 +274,7 @@ exe 版和源码版共用同一套子命令：源码运行写 `python -m st_rota
 | `bench [-c <cfg>] -n N -p P` | 并发压测，验证轮换效果 |
 | `subkey <action> [-c <cfg>]` | 管理用户 Key（list / create / toggle / reset / revoke） |
 | `demo` | 离线演示，不需要真实 Key |
-| `--version` / `-V` | 打印版本号（exe 版输出 `st-rotator 3.1.0`） |
+| `--version` / `-V` | 打印版本号（exe 版输出 `st-rotator 4.0.0`） |
 
 > `-c/--config` **可以省略**：省略时默认用 `config.json`（exe 版 = exe 同目录，源码运行 = 当前目录）。
 > exe 版可直接 `st-rotator.exe status`、`st-rotator.exe --version`。
@@ -625,13 +625,14 @@ packaging/          # 打包（单 exe：build.py 构建脚本、entry.py 入口
 
 ## 历史版本
 
-- **未发布 · 2026-12-24 429 复测与路由更新（当前工作区）**：
+- **v4.0.0（当前）· 2026-12-24 429 复测、路由重构与控制台改版**：
   - 重新实测当前上游：账号 RPS 约 5 req/s；`EndpointTPMExceeded` 与 `resource pool instance tpm exhausted` 是模型级软限流；无效 Key 已返回 401；旧 `rpm_limit=2` / 固定 60s 窗口 / 统一 30→60→90s 冷却过时。详见 [复测记录](docs/429-recheck-2026-12-24.md)。
   - 429 细分为 `rps` / `tpm` / `pool_tpm` / `unknown`，RPS 只做账号级约 1s 暂停，TPM/资源池只冷却“账号 + 当前模型”（5→10→20→30s），同账号其它模型继续可用；已知 429 不再惩罚全局 AIMD。
   - 新增账号级 `rps_limit` 本地削峰（示例默认 4）；默认调度策略改为 `adaptive`，优先避开当前模型连续 429 的账号，再按在途分散。
   - 移除 `flash_lite_exchange`（推广池烧点）、`model_filter.hidden`、已下线模型的策略/默认值、`sensenova-6.8-flash` 本地元数据覆盖和 429 鉴权猜测。默认模型更新为 `deepseek-flash`。
+  - **控制台改版**：深色侧栏导航 + 概览 / 接入与模型 / Key 池 / 用户与用量 / 运行参数五个独立视图；新增 KPI 图标、实时日志终端、统一表单/表格/状态样式、亮暗主题与窄屏适配，移除原单页堆叠布局的冗余留白。
   - 离线回归新增 `tests/test_rate_limit_routing.py`；同步更新模型策略、配置示例与文档。
-- **v3.1.0（最近发布版）**：**支持生图模型与 `/v1/*` 通用接口原样透传（同步自 `dsh-sensenova-pool` v1.3.0）。**
+- **v3.1.0**：**支持生图模型与 `/v1/*` 通用接口原样透传（同步自 `dsh-sensenova-pool` v1.3.0）。**
   - **生图与 `/v1/*` 通用透传**：除 `/v1/chat/completions` 与 `/v1/models` 外，现完整支持 `sensenova-u1.5-lite` 等生图模型使用的 `/v1/images/generations`、`/v1/images/edits`、`/v1/images/variations` 及其他合法 `/v1/*` 端点（支持 `GET` / `HEAD` / `POST` / `PUT` / `PATCH` / `DELETE`），均走多 Key 轮换池。
   - **原样请求体与多格式兼容**：透传路径直接转发原始字节与 `Content-Type`，同时兼容商汤 JSON（`images` / `image_url` / `watermark` / `prompt_extend` 等）与 `multipart/form-data` 二进制表单上传，不经对话请求体清洗；响应原样透传状态码、二进制内容、HEAD/204 与 `text/event-stream` 流式数据（请求体上限提升至 64 MiB）。
   - **生图独立超时保护**：`/v1/images/*` 默认单次上游读超时至少 **180 秒**（可通过配置项 `image_timeout` 覆盖），避免高分辨率生图/图生图被对话默认的 60 秒超时误杀并触发重复重试。
