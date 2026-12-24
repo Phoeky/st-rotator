@@ -29,20 +29,21 @@
 
 | 问题 | 现象 | 本工具的处理 |
 |---|---|---|
-| **限流口径不透明** | 429 何时出现无法预判；有的服务按**请求数**限，有的按 **token 量**限 | 主动限速（固定 / AIMD）+ **按实测窗口长度冷却**，把 429 在网关内部消化 |
-| **错误分类不清晰** | 有的网关用 429 表达鉴权失败，简单的"遇 429 就重试"会在坏凭据上空转 | 解析响应体，区分"暂时限流"与"凭据失效"，分别处理 |
+| **限流口径不透明** | 429 不再只有一种：账号 RPS、模型 TPM、共享资源池 TPM 的恢复时间完全不同 | 解析响应体分型：RPS 亚秒级停、TPM 按**模型**短冷却并逐级退避，不再一把 429 封整账号 |
+| **错误分类不清晰** | 2026-12-24 复测：无效 Key 已返回 401；429 只表示限流 | 401/403 才判凭据失效；429 不再猜鉴权，只按限流类型路由 |
 | **尾延迟爆炸** | 无限重试导致单个请求挂几分钟 | 单请求等待预算（`max_total_wait`），超预算立刻失败，把延迟上限钉死 |
 
-**核心设计取向：先把限流口径测出来，再决定调哪个旋钮。**
+**核心设计取向：先测清楚是哪一种 429，再做局部反应。**
 
-限流参数里最容易被调错的是 QPS。如果上游实际是按 **token 量**限流的，
-那么把 QPS 从 `0.3` 调到 `0.1` 对失败率**毫无改善** —— 请求频率根本不是瓶颈，
-限速器降速只是在对着一个它没造成的现象做反应。真正该调的是**冷却时长**：
-上游的恢复窗口有多长，冷却就该有多长。
+2026-12-24 对当前商汤上游复测后的结论与旧版不同：
 
-撞到 429 时，本工具会**降低**发往上游的速率，而不是立刻换一把 Key 继续冲。
-把 429 在网关内部消化掉，成功率、延迟、429 次数都能显著改善，
-同时对上游更友好 —— 这既是工程上的更优解，也是更稳妥的用法。
+- 账号级 **RPS 约 5 req/s**，突发会立即 `429 rps exhausted`，但约 0.25s 后即可恢复；
+- `deepseek-flash` 的 `EndpointTPMExceeded` / `resource pool instance tpm exhausted` 是**模型级软限流**，同 Key 立即重试就可能成功，且同账号其它模型仍可用；
+- `sensenova-6.8-flash-lite` 单账号单分钟突发 18k output tokens 未触发 TPM 拒绝，旧版“1–2k TPM / 固定 60s 窗口”已过时；
+- 所有 429 都没有 `Retry-After`，但响应体可以区分类型；`rps` 与 `resource pool tpm` 的 `code` 都是 `"8"`，不能只看 code。
+
+所以撞到 429 时，不再统一把 Key/账号打入 30–90s 冷却，也不再让一个账号的局部 429 拉低全局 QPS。
+网关只暂停真正受限的维度（账号 RPS 或“账号 + 模型”），其它账号、其它模型继续服务。
 
 具体的实测方法、数字和调参结论见 [限流口径实测](#限流口径实测)。
 
@@ -55,14 +56,19 @@
 - **系统托盘（Windows）** —— 图标颜色即健康度，双击开控制台，右键可操作
 - **用户 Key** —— 签发多把独立对外凭据，按用户 Key 统计输入 / 输出 token 与缓存命中；用户 Key 只能调 API，无法访问管理页面
 - **配置热更新** —— 控制台里改完立即生效并落盘，不需要重启任何东西
+- **429 分型路由** —— 识别 RPS / 端点 TPM / 资源池 TPM；模型级冷却隔离，自适应调度优先避开连续限流的账号
 
 ## 商汤模型兼容规则
+
+2026-12-24 实测 `/v1/models` 当前清单：
+`sensenova-6.8-flash-lite`、`kimi-k3`、`deepseek-flash`、`sensenova-6.8-flash`、`glm-5.3`、`sensenova-u1.6-lite`、`sensenova-6.9-flash`。
+已下线的 `deepseek-v4-flash`、`deepseek-v4.1-flash`、`glm-5.2`、`sensenova-u1.5-lite` 不再保留兼容策略或默认引用。
 
 OpenAI 聊天入口（含 Python 客户端、默认模型与流式请求）按最终模型应用兼容策略：
 
 - `glm-5.3` 只接受 `low / high / max`：`xhigh → max`，`none / off / minimal / medium → low`。其他已验证模型按各自词表归位，不做全局档位替换；未知模型保持原样。已知模型的无效档位字段会被移除。
 - `kimi-k3` 的 `temperature` 只有 `1` 合法：已传且非 `1` 时纠正，未传不补。其他模型温度不变。
-- 控制台及 OpenAI / Anthropic 模型列表统一将 `sensenova-6.8-flash` 的上下文元数据纠正为 `1048576`，Flash-Lite 仍为 `262144`。依据为源项目 2026-11-17 的实测记录；上游真实限制变更时需复验。这只纠正元数据，不会扩大真实窗口或改写请求的 `max_tokens`。
+- 上游当前已为 `sensenova-6.8-flash` 返回 `context_length: 1048576`，不再做本地元数据覆盖；控制台与两条 API 模型清单原样保留上游字段。
 
 上述请求参数策略不应用于 Anthropic Messages 或其他透传 API，不转换 Anthropic `thinking`；窗口/输出上限设置面板暂不提供。
 
@@ -143,14 +149,14 @@ PyInstaller 不支持交叉编译，Windows 的 exe 只能在 Windows 上构建�
 |---|---|
 | Base URL | `http://127.0.0.1:8899/v1` |
 | API Key | 启动时 `--token` 指定的本地口令 |
-| 模型名 | `deepseek-v4-flash`（或其他已支持的模型） |
+| 模型名 | `deepseek-flash`（或其他已支持的模型） |
 
 ```python
 from openai import OpenAI
 
 client = OpenAI(base_url="http://127.0.0.1:8899/v1", api_key="<本地口令>")
 resp = client.chat.completions.create(
-    model="deepseek-v4-flash",
+    model="deepseek-flash",
     messages=[{"role": "user", "content": "你好"}],
 )
 ```
@@ -191,7 +197,7 @@ client = Anthropic(
     api_key="<本地口令>",
 )
 msg = client.messages.create(
-    model="deepseek-v4-flash",
+    model="deepseek-flash",
     max_tokens=1024,
     messages=[{"role": "user", "content": "你好"}],
 )
@@ -203,7 +209,7 @@ print(msg.content)
 curl http://127.0.0.1:8899/anthropic/v1/messages \
   -H "x-api-key: <本地口令>" -H 'anthropic-version: 2023-06-01' \
   -H 'content-type: application/json' \
-  -d '{"model":"deepseek-v4-flash","max_tokens":256,
+  -d '{"model":"deepseek-flash","max_tokens":256,
        "messages":[{"role":"user","content":"你好"}]}'
 ```
 
@@ -283,9 +289,11 @@ exe 版和源码版共用同一套子命令：源码运行写 `python -m st_rota
 ```jsonc
 {
   "base_url": "https://token.sensenova.cn/v1",
-  "default_model": "deepseek-v4-flash",
+  "default_model": "deepseek-flash",
 
-  "strategy": "round_robin",     // round_robin | least_inflight | least_recent | weighted
+  // adaptive：先避开当前模型连续 429 的账号，再按在途分散；
+  // 也保留 round_robin / least_inflight / least_recent / weighted
+  "strategy": "adaptive",
   "max_attempts": 8,             // 单个请求最多换几次 Key
   "max_total_wait": 120,         // 单请求总等待预算（秒），0 = 不限
   "acquire_fail_fast": 15,       // 最快可用时刻超过该秒数时立即返回 429，不干等（0 = 关闭）
@@ -296,62 +304,54 @@ exe 版和源码版共用同一套子命令：源码运行写 `python -m st_rota
   "fixed_backoff": 1,            // 固定模式下每次都等这么多秒（默认 1s）
 
   "rate_control": {
-    "mode": "fixed",             // off | fixed | adaptive
-    "qps": 0.2,                  // fixed 的目标速率；adaptive 的初始速率
+    "mode": "fixed",             // off | fixed | adaptive（全局主动限速）
+    "qps": 0.2,
     "min_qps": 0.15,
     "max_qps": 1.5,
-    "decrease": 0.85,            // 撞 429 时的乘性衰减系数（仅 adaptive）
+    "decrease": 0.85,
     "increase_step": 0.05,
-    "recovery_seconds": 8        // 距离上次 429 多久才允许提速（仅 adaptive）
+    "recovery_seconds": 8
   },
 
   "cooldown": {
-    "base": 30,                  // ★ 首次冷却秒数（默认 30s）
-    "factor": 2,                 // 连续 429 时翻倍 → 30s → 60s → 90s
-    "max": 90,                   // 单次冷却上限
+    "base": 30,                  // 无法识别类型的 429 兜底序列
+    "factor": 2,
+    "max": 90,
+
+    "rps_pause": 1,              // ★ 账号级 RPS 耗尽的短暂停（秒），不累计、不连坐模型
+    "tpm_base": 5,               // ★ 可识别 TPM / 资源池耗尽的首次模型级冷却（秒）
+    "tpm_factor": 2,             //   连续命中时 5 → 10 → 20 → 30s
+    "tpm_max": 30,
+
     "jitter": 0.5,
     "invalid_ttl": 600,          // 失效 Key 多久后允许再探一次
-    "server_error": 2
+    "server_error": 2,
+    "model_unavailable": 300     // “模型不在套餐”只冷却当前模型
   },
 
   // 可用模型白名单：留空 = 全部可用；列出后只有这些模型能被调用，
   // 清单只列出它们，路由层对名单外的请求直接 400 拦截
   "model_filter": {
-    "available": ["deepseek-v4.1-flash", "some-vendor-*"]   // 精确名或 * 通配
+    "available": ["deepseek-flash", "sensenova-6.8-flash-lite"]   // 精确名或 * 通配
   },
 
   "accounts": [
     {
       "name": "账号1",
       "api_keys": ["${SENSENOVA_KEY_1}"],   // 支持 ${ENV} 占位符
-      "rpm_limit": 2,                       // ★ 该账号每分钟最多几次，按实测额度填
+      "rps_limit": 4,                       // 账号级本地 RPS 闸门（实测上游约 5 req/s）
       "max_concurrency": 16,                // 每把 Key 的最大并发请求数（默认 16）
       "weight": 1
     }
-  ],
-
-  // 智能一换一：账号因「套餐额度耗尽」冷却时，自动用该账号并发烧推广池模型
-  //（长文+大图），按官方活动「1 推广池积分换 1 通用池积分」加速回补。
-  // 控制台「运行参数」里有开关和参数表单，改动即生效并落盘。
-  "flash_lite_exchange": {
-    "enabled": false,             // 总开关
-    "model": "sensenova-6.8-flash-lite",
-    "concurrency": 2,
-    "requests_per_trigger": 4,
-    "min_interval_s": 300,        // 同账号触发最小间隔
-    "long_text_max_tokens": 1024,
-    "image_enabled": true,
-    "image_size": 512,
-    "max_workers": 8              // 全局最多同时烧点的账号数
   ]
 }
 ```
 
-**`rpm_limit` 是账号级配额**：同一账号下的多把 Key 共享同一个 60 秒窗口，撞到上限时整个账号一起停（避免同账号的多把 Key 连环送死）。所以这里填的是**账号总配额**，不要再除以 Key 数量 —— 除以 Key 数量是旧的「每把 Key 各自一个窗口」语义，会让闸门被收窄 N 倍。
+**`rps_limit` 是当前最重要的主动闸门。** 2026-12-24 实测上游约 5 req/s/账号，突发超过会立即 `429 rps exhausted`；本地按账号保留 1 秒滑动窗口，默认示例取 4 留余量。`rpm_limit` 仍可作为其它上游的可选 60 秒窗口限制，但当前商汤实测不再受旧的 2 RPM 约束，默认配置已不再填写。
 
-**`acquire_fail_fast` 决定"等还是立刻认输"。** 当池子里所有 Key 都在冷却（如套餐额度耗尽、整体 429）时，`acquire()` 会按 `acquire_timeout` 一直等下去——额度耗尽的场景下所有 Key 的冷却往往长达数分钟，干等会把单个请求的首字延迟拖到几十秒甚至超时。设了 `acquire_fail_fast`（秒）后，若「最快可用时刻」仍大于该值，网关立即返回 **429 + `Retry-After`**，让上层立刻改道，而不是傻等。默认 `15`；不想快速失败可设 `0` 恢复旧行为。
+**`cooldown` 已按 429 分型拆开。** `rps_pause` 只暂停账号约 1 秒；`tpm_base/factor/max` 只冷却“账号 + 当前模型”，默认 5→10→20→30s，同账号其它模型不受影响；`base/factor/max` 只给无法识别的 429 兜底。旧版把所有 429 统一按 30→60→90s 冷却整把 Key/账号的做法已废弃。
 
-> ⚠️ 这是"本地池子不可用"时的快速失败，不影响正常限流路径。它把「全部 Key 都不可用」从上游故障（502）降级成可重试的限流（429），上层按 429 处理即可。
+**`acquire_fail_fast` 决定“等还是立刻认输”。** 当某模型在所有账号上都处于冷却、最快可用时刻仍超过该秒数时，网关立即返回 **429 + `Retry-After`**，而不是继续干等。它只影响本地池不可用时的快速失败，不会把 RPS 的亚秒级暂停误判成长时间不可用。
 
 **`backoff_mode` 决定重试之间等多久。** 两种模式，控制台「运行参数」里可直接切换、改动即生效：
 
@@ -360,167 +360,83 @@ exe 版和源码版共用同一套子命令：源码运行写 `python -m st_rota
 | `exponential` | 0.5s → 1s → 2s → 4s → 8s（封顶），叠 30% 抖动 | 额度耗尽、越撞越慢的场景，默认 |
 | `fixed` | 每次都是 `fixed_backoff`（默认 1s），叠 30% 抖动 | 上游限流窗口很短，只想错开一下、别越等越久 |
 
-两种模式都带 30% 以内的随机抖动，避免多进程/多并发同时苏醒又同时撞墙。切换 `fixed` 时，指数模式的 `retry_backoff` / `max_retry_backoff` 不起作用；切回 `exponential` 立即恢复原序列。
+**`model_filter.available` 是可用的模型白名单。** 留空表示不限制；配置后控制台与 `/v1/models` 只列出白名单内模型，路由层对名单外模型的请求直接 400 拦截。支持精确名与 `*` 通配。旧版 `model_filter.hidden` 已移除（不再接受该字段），请把想放行的模型写进 `available`。
 
-**`model_filter.available` 是可用的模型白名单。** 有些上游会在 `/v1/models` 里列出实际跑不通或极不稳定的模型（例如商汤的 `deepseek-v4.1-flash`），自己或上层 agent 一旦选中就会反复失败。旧版 `model_filter.hidden` 只能把它们"藏"出清单（且不拦显式请求）；`available` 反过来用**白名单**：留空（默认）不限制；配进 `available` 后，**控制台选择器和网关透传的 `/v1/models` 只列出白名单内的模型**，同时**路由层对点名名单外模型的请求直接返回 400 拦截，不再转发给上游**——是真封锁，不是只藏不拦。支持精确名与 `*` 通配，例如 `"deepseek-v4.1-*"`；控制台模型清单下方会显示"已启用可用模型白名单，拦截 N 个不可用模型"。**在控制台「默认模型」卡片里直接勾选**：模型清单下方有可用模型多选框（可「全选 / 清空 / 应用」），改动立即生效并落盘到 `config.json` 的 `model_filter.available`。
+**已移除的过时功能：**
 
-> 旧配置文件里的 `model_filter.hidden` 会被**忽略**（语义与白名单相反，无法安全转换），相当于不限制；请把想放行的模型改写进 `available`。请求未点名模型时按默认模型判断，默认模型不在白名单内同样会被 400 拦截。
+- `flash_lite_exchange`（“智能一换一”推广池烧点）：依赖已过期的官方积分活动，且会主动放大上游流量；配置里出现该字段会直接报未知字段错误，控制台也不再显示相关表单。
+- `model_filter.hidden`：只藏清单不拦截的旧黑名单语义，已由 `available` 白名单替代。
+- 已下线模型 `deepseek-v4-flash` / `deepseek-v4.1-flash` / `glm-5.2` / `sensenova-u1.5-lite` 的默认值、示例和逐模型策略。
+- `sensenova-6.8-flash` 的本地上下文元数据覆盖：上游现已返回正确的 `1048576`。
+- 429 响应里的“鉴权伪装”猜测：当前无效 Key 统一返回 401。
 
-> 💡 **v1.6.0 起：冷却起算点改为"在途结束"。** 撞上游 429 时，如果这把 Key 还有在途请求没返回，冷却窗口**不**立即起算——先记下本次冷却时长，等这把 Key 的占用（在途）全部归零后才开始计时，请求本身占用的时间不会白耗冷却窗口；期间该 Key 也不会被调度到。另外每把 Key 的默认并发从 4 提到 **16**（控制台加 Key 可填 1~256），HTTP 连接池随之扩到 512，可以更充分地吃满多把 Key 的吞吐。
+> 💡 默认并发上限仍为 **16**（控制台加 Key 可填 1~256），HTTP 连接池 512。并发高不等于可以绕过账号 RPS；本地 `rps_limit` 与模型级软冷却会一起限流。
 
-> ⚠️ **`cooldown.base` 是最容易调错、也最该调的一个参数 —— 它应该 ≈ 上游的限流恢复窗口。**
-> 默认按「30s → 60s → 90s」的递增序列（`base=30`、`factor=2`、`max=90`）设计：
-> 第一次撞墙停 30s 就能再试，连续撞墙才逐级拉长，避免一次 429 就把 Key 长时间封死。
-> 填小了会让一把已经撞墙的 Key 在几秒后被反复重试，全是白打的请求，
-> 实测能把重试放大 **3 倍以上**，成功率反而更低（详见 [限流口径实测](#限流口径实测)）。
+> ⚠️ 用全局 `adaptive`（AIMD）限速时，`decrease=0.85` / `recovery_seconds=8` 仍是温和收敛的默认值。但**已知的 RPS / 模型 TPM 429 不再惩罚全局 AIMD**，避免一个账号的局部抖动拖慢整池；只有无法识别类型的 429 才会触发全局降速。
 
-> ⚠️ **`rpm_limit` 填太大等于这个闸门不存在。** 如果你填 `30` 而上游真实额度只有 `2`，
-> 那么池子永远不会拦，只会把 429 留给上游去回。按实测额度填。
-
-> ⚠️ 用 `adaptive` 模式时**不要改小 `decrease`、也不要把 `recovery_seconds` 调大。**
-> `0.85` / `8` 是实测调出来的：改成 `0.6` / `20` 会让速率触底爬不回来，吞吐掉到原来的三分之一。
-> 但如果上游是按 token 量限流，AIMD 控制的就是错的变量 —— 这种情况请改用 `fixed`。
-
-### 配额估算
+### 配额估算（2026-12-24 复测后）
 
 > **前提：只用你本人有权使用的凭据。**
 > 请勿把他人账号的 Key 放进池子，也不要通过批量注册账号放大免费额度 ——
 > 那既违反绝大多数服务商的条款，也不是本工具的设计用途。
 
-**先测口径，再算产能。** 很多 OpenAI 兼容端点（包括商汤日日新）的实际限制是
-**每分钟 output tokens（TPM）**，而不是每分钟请求数（RPM）。
-这种情况下产能与「单次输出多大」直接挂钩：
+旧版按“单账号约 1000–2000 output tokens/分钟”估算产能的公式已不适用于当前上游。当前实测更接近：
 
-```
-可持续 req/s = 账号数 × 单账号额度(tokens/min) ÷ 单次输出(tokens) ÷ 60
-```
-
-实测商汤日日新的单账号额度约 **1000~2000 output tokens/分钟**，按 1500 估算，
-6 把 Key 的产能随单次输出大小的变化：
-
-| 单次输出 | 可持续速率 | 典型场景 |
+| 维度 | 当前观察 | 对配置的含义 |
 |---|---|---|
-| 300 tokens | 0.50 req/s | 短问答、分类、信息抽取 |
-| 500 tokens | 0.30 req/s | 短代码片段、摘要 |
-| 750 tokens | 0.20 req/s | 中等 HTML 片段 |
-| 1000 tokens | 0.15 req/s | 整页 HTML / 长文 |
-| 2500 tokens | 0.06 req/s | 大文件生成 |
+| 账号 RPS | 约 5 req/s，边界 4–5 有抖动，超了立刻 `rps exhausted` | 每账号 `rps_limit: 4`，并发请求分散到不同账号 |
+| `sensenova-6.8-flash-lite` | 单账号单分钟突发 **18,033** completion tokens 未触发 TPM 拒绝 | 不再需要把 QPS 压到 0.1–0.3 来“省 token” |
+| `deepseek-flash` | 小请求几次后就可能 `EndpointTPMExceeded` / `resource pool tpm exhausted`，数秒到数十秒恢复 | 让路由按模型短冷却、换账号/Key 重试，不要封整账号 |
+| 模型隔离 | `deepseek-flash` 429 时，同 Key 的 `flash-lite` 仍 200 | 一个模型限流不影响其它模型 |
 
-> **降输出比加 Key 更划算。** 让上层 agent 输出 diff/patch 而不是整个文件，
-> 产能立刻翻几倍，而且不增加凭据数量。
-
-在合规使用自有凭据的前提下，按下面的方式估算所需 Key 数：
-
-```
-所需 Key 数 ≈ 峰值请求数/分钟 ÷ 单把 Key 的实测可用速率 × 1.5（安全余量）
-```
-
-| 场景 | 峰值调用量 | 建议 Key 数 |
-|---|---|---|
-| 个人轻量 | ~2 req/min | 2 把 |
-| 单人 Agent | ~5 req/min | 3~4 把 |
-| 3~5 人小团队 | ~15 req/min | 8~10 把 |
-| 20 人团队 | ~60 req/min | 25~30 把 |
-
-> 上表按「单次输出 ≤500 tokens」估算。接 Agent 类应用要按工具调用循环估：
-> 一个用户回合可能触发 5~20 次模型调用，远高于聊天场景。
-> 如果单次输出动辄上千 tokens，请用上面的公式重新算 —— Key 数要多得多。
-
-**如果加了 Key 吞吐仍然上不去**，先按 [限流口径实测](#限流口径实测) 的方法测一遍口径：
-瓶颈可能不在凭据数量，而在上游按账号独立的 token 额度。这种情况下
-**降低单次输出或错峰使用**比继续加 Key 有效。
+容量规划优先看**账号数 × 每账号可用 RPS**；对 `deepseek-flash` 这类软限流明显的模型，多账号轮换与短退避比继续加全局 QPS 更有效。输出仍应尽量精简，但不再按旧 TPM 数值做硬公式。
 
 ## 限流口径实测
 
-> 这一节是**方法 + 实测数字**。换一个上游时照这个流程重测一遍，比凭感觉调参有效得多。
+> 2026-12-24 对当前商汤上游的复测完整记录见
+> [docs/429-recheck-2026-12-24.md](docs/429-recheck-2026-12-24.md)。
+> 这一节保留方法和影响路由的结论；上游策略会变，换时间/换上游请按同样方法重测。
 
-### 为什么不能靠猜
+### 第 0 步 · 先看响应头与响应体
 
-判断"该不该调 QPS"，只需要一个数：**你实际发往上游的请求速率**。
+当前 429 **不返回** `Retry-After` / `X-RateLimit-*`，只有 `X-Request-Id`。必须读响应体：
 
-```
-实际上游尝试速率 = upstream_attempts ÷ uptime_seconds     # 见 GET /stats
-```
-
-把它和限速器的设定值比。如果实测值**远低于**设定值，说明**限速器从未成为瓶颈** ——
-它每次降速都是在对一个它没造成的现象做反应。此时调 QPS 不会改善任何指标。
-
-### 四步探测法
-
-**第 0 步 · 先看有没有现成答案**
-
-```bash
-curl -si -H "Authorization: Bearer $KEY" https://<host>/v1/models | head -30
+```json
+{"error":{"message":"rps exhausted","type":"quota_exceeded_error","code":"8"}}
+{"error":{"message":"inference exceeds tpm/rpm limit","type":"rate_limit_error","code":"RateLimitExceeded.EndpointTPMExceeded"}}
+{"error":{"message":"resource pool instance tpm exhausted","type":"quota_exceeded_error","code":"8"}}
 ```
 
-找 `x-ratelimit-*` / `retry-after` 响应头，有就直接读。很多网关什么都不返回
-（商汤只返回 `X-Request-Id`），那就只能行为探测。同时把 429 的**响应体原文**打出来 ——
-措辞本身就是线索（`tpm/rpm limit` 还是 `insufficient_quota`）。
+注意 `rps` 与 `resource pool tpm` 的 `code` 都是 `"8"`，必须看 `message` / `type`，不能只看 code。
 
-**第 1 步 · 排除 RPM / RPS**
+### 第 1 步 · 测 RPS 与作用域
 
-同一批 Key 各发 1 次极小请求（`max_tokens=8`），**零间隔**。
+- 同一账号零间隔并发 8 个请求：**5 个 200、3 个立即 429 `rps exhausted`**；6 并发为 5/1，5 并发多数 5/0 或 4/1（边界抖动）。
+- 5 个长请求在途时，分别在 +1.2s、+2.4s 追加第 6、7 个：**都 200** → 不是并发数上限，是每秒请求预算。
+- 三个账号同时各发 5 个：**15/15 200** → RPS 按账号独立。
+- 命中 `rps exhausted` 后约 **0.25s** 重试成功 → 恢复远快于旧版 30s 冷却。
+- 同账号顺序 8 个小请求（约 10s 内）全 200 → 旧的本地 `rpm_limit=2` 已明显不符合现实。
 
-- 全 200 → RPM/RPS 不是瓶颈，别再调 QPS
-- 出现 429 → 按请求数限流，去看 `retry_after`
+### 第 2 步 · 测 TPM / 资源池与模型隔离
 
-**第 2 步 · 定位 TPM**
+- `flash-lite` 单账号并发 5×4096：**全部 200，共 18,033 output tokens**，未触发 TPM 拒绝；并发 8×2048 时 5 个 200（10,240 tokens），另外 3 个是 RPS 429。
+- `deepseek-flash` 同 Key 约每 1s 发一个 `max_tokens=16` 小请求：很快出现 `EndpointTPMExceeded`，隔几秒又成功；随后可能出现 `resource pool tpm exhausted`，约 19–58s 后恢复。
+- 同 Key 的 `deepseek-flash` 还在 429 时，`sensenova-6.8-flash-lite` 两次都 200 → **TPM/资源池冷却必须按模型隔离**。
+- 不同账号在同一时刻对 `deepseek-flash` 的表现不完全一致（部分 429、部分 200），说明资源池/后端容量存在共享，不是“每账号固定 60s 窗口”。
 
-先让一个账号生成一大段文本，**紧接着零间隔**用其余账号各发一次极小请求。
+### 第 3 步 · 据此调参
 
-- 其余账号大量 429 → 额度**共享**（同账号多 Key / 同 IP 级限流）
-- 其余账号基本正常 → 额度**按账号独立**
-
-**第 3 步 · 单账号自证 + 测恢复窗口（最关键的一组）**
-
-只用一个账号，按顺序执行，记录每一步的状态码：
-
-```
-2 次极小请求            → 基线
-1 次大生成（如 2000 tokens）
-紧接着 3 次极小请求      → 看第几次 429
-等 65 秒
-再 3 次极小请求          → 看是否完全恢复
-```
-
-大生成后立刻 429、65 秒后全恢复 → **确认是 TPM + 60 秒滚动窗口**。
-65 秒后仍 429 → 不是分钟级窗口，可能是日配额耗尽，得换思路。
-
-**第 4 步 · 量化单账号容量**
-
-同一账号**零间隔**连发「业务真实大小」的请求，打到第一次 429 为止，
-累计 `usage.completion_tokens`。**这个累计值就是单账号额度**，代入上面的产能公式。
-
-### 实测结果（商汤日日新，2026-09-15）
-
-| 实验 | 做法 | 结果 |
+| 参数 | 当前建议 | 原因 |
 |---|---|---|
-| 排除 RPM | 6 把 Key 零间隔各发 1 次极小请求 | **6/6 全 200**（0.6 req/s 突发） |
-| 跨账号影响 | 账号1 生成 2500 tokens 后打其余 5 把 | 4/5 成功 → 额度**按账号独立** |
-| 单账号自证 | 大生成 → 连发 3 次 → 等 65s → 再连发 3 次 | 200,**429,429** → 65s 后 **200,200,200** |
-| 量化容量 | 账号6 连发千 token 级请求 | 第 1 次成功，**第 2 次立刻 429** |
+| `strategy` | `adaptive` | 先避开当前模型连续 429 的账号，再按在途分散 |
+| `accounts[].rps_limit` | **4** | 上游约 5 req/s/账号，留余量提前削峰 |
+| `cooldown.rps_pause` | **1s** | RPS 亚秒级恢复；不累计、不连坐模型 |
+| `cooldown.tpm_base` | **5s** | 端点 TPM 数秒内恢复；资源池可能更久，由连续命中逐级退避 |
+| `cooldown.tpm_factor` / `tpm_max` | **2 / 30s** | 连续命中 5→10→20→30s，避免一次 429 封死整账号 |
+| `rate_control.mode` | `fixed` 或 `off` 均可 | 已知 RPS/TPM 429 不惩罚全局 AIMD；全局 QPS 不再是主要旋钮 |
+| `max_attempts` / `max_total_wait` | 保留预算上限 | 软限流可重试，但不能无限挂起 |
 
-**结论**
-
-- 限制是 **TPM（每分钟 output tokens）**，不是 RPM
-- 单账号额度 **≈1000~2000 tokens/分钟**，且**各账号不一致**（实测 1000 vs 2024）
-- 撞墙后 **60 秒完全恢复**
-- 429 响应体统一为 `{"error":{"message":"inference exceeds tpm/rpm limit",...}}`
-- 上游**不返回任何限流响应头**，只能行为探测
-
-### 调参结论
-
-| 参数 | 怎么定 | 为什么 |
-|---|---|---|
-| `cooldown.base` | 默认 **30s**，配 `factor=2`/`max=90` 得 30→60→90s | 填 3s 会让撞墙的 Key 在几秒后被反复重试，白打 5 次才停满窗口 |
-| `rpm_limit` | **单账号额度 ÷ 单次输出**（账号级总配额，勿再除以 Key 数） | 填 30 而真实额度是 2，这个闸门等于不存在 |
-| `rate_control.qps` | 按产能公式算 | 别拍脑袋 |
-| `rate_control.mode` | 上游按 TPM 限流时用 `fixed` | AIMD 调的是 QPS 而瓶颈是 token 量，控制变量错了 |
-| 单次输出大小 | **尽量小** | 产能与输出 token 数成反比，这是最大的杠杆 |
-
-> 按这套参数（商汤 6 把 Key）：重试放大**预期**从 3.25× 降到接近 1×，
-> 那些白打的 429 不再发生，客户端等待时间大幅下降。
-> 注意这**不提升峰值吞吐** —— 峰值由上游额度决定，任何客户端参数都突破不了。
+> 任何客户端参数都不能突破上游真实额度；本项目只做客户端侧的分型退避、账号轮换与模型隔离。
 
 ## 常见问题排查
 
@@ -538,7 +454,7 @@ curl -si -H "Authorization: Bearer $KEY" https://<host>/v1/models | head -30
 
 **先说结论**：**这不是 st-rotator 造成的，是商汤网关对请求体本身的严格校验。**
 把同一份请求体**直连**上游，会得到**一模一样**的 400；网关只是如实透传。
-实测对比（2026-10-30，`deepseek-v4-flash`）：
+实测对比（2026-10-30，当时默认 `deepseek-v4-flash`；该模型现已下线，以下为历史记录）：
 
 ```
 直连上游  HTTP 400 | ('inference request is invalid', 'invalid_request_error', 'invalid_parameter_error')
@@ -550,7 +466,7 @@ curl -si -H "Authorization: Bearer $KEY" https://<host>/v1/models | head -30
 `{"role": "assistant", "content": null}` 表示"这一轮没有文本、只有工具调用"，
 OpenAI 与 DeepSeek 直连都接受，但商汤的 schema 更严：
 
-| 请求体写法 | 商汤 `deepseek-v4-flash` | 说明 |
+| 请求体写法 | 商汤 `deepseek-v4-flash`（历史实测） | 说明 |
 |---|---|---|
 | `{"role":"developer","content":"…"}` | ❌ 400 | **Codex 等新框架常用**，商汤只认 `system` |
 | `{"role":"assistant","content":null,"tool_calls":[…]}` | ✅ 200 | 带工具调用时 `null` 合法 |
@@ -569,7 +485,7 @@ OpenAI 与 DeepSeek 直连都接受，但商汤的 schema 更严：
 
 > ⚠️ 网上有资料说商汤还拒收 `response_format`、`thinking`、`tool_choice: "auto"`、
 > 多条 `system` 消息、`tools[*].function.strict: null` —— 那套结论针对的是
-> **`sensenova-6.7-flash-lite`** 等模型。在 **`deepseek-v4-flash`** 上实测这些字段
+> **`sensenova-6.7-flash-lite`** 等模型。在当时的 **`deepseek-v4-flash`** 上实测这些字段
 > **全部 200**，不要照搬那套清洗规则。
 
 **网关侧修复（v2.0.0 起）**：网关在转发前做**语义等价**的规范化
@@ -611,21 +527,26 @@ OpenAI 与 DeepSeek 直连都接受，但商汤的 schema 更严：
 ```bash
 curl https://token.sensenova.cn/v1/chat/completions \
   -H "Authorization: Bearer $SENSENOVA_KEY" -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4-flash","messages":[
+  -d '{"model":"deepseek-flash","messages":[
         {"role":"user","content":"hi"},
         {"role":"assistant","content":null}]}'
 ```
 
-### 429 `inference exceeds tpm/rpm limit`
+### 429：先看响应体是哪一种
 
-商汤的 429 是**租户级共享滑动窗口**，换 Key、换模型都解不开（详见
-[限流口径实测](#限流口径实测)）。网关内部会轮换 Key 并按其恢复窗口冷却，
-冷却期间请求在池里排队等释放——所以"变慢"通常是在等窗口恢复，不是卡死。
-按实测额度配好 `rpm_limit` 与 `rate_control`，比事后重试更有效。
+2026-12-24 复测当前上游有三类 429（详见 [限流口径实测](#限流口径实测)）：
+
+| 响应体关键信息 | 类型 | 网关行为 |
+|---|---|---|
+| `rps exhausted`（`quota_exceeded_error`，code `"8"`） | 账号级 RPS 瞬时耗尽 | 账号暂停约 1s，不累计失败、不连坐其它模型；本地 `rps_limit` 提前削峰 |
+| `inference exceeds tpm/rpm limit` / `EndpointTPMExceeded` | 端点 TPM 软耗尽 | 只冷却“账号 + 当前模型”，默认 5s 起，连续命中逐级退避 |
+| `resource pool instance tpm exhausted`（同样是 code `"8"`） | 共享资源池 TPM 软耗尽 | 同上；换账号/Key 可能立即成功，资源池恢复可能要数十秒 |
+
+这三类都没有 `Retry-After` 响应头。旧版把 429 当成“租户级固定 60s 窗口、统一冷却整账号”的做法已废弃；现在 `deepseek-flash` 的 429 期间，同 Key 的 `sensenova-6.8-flash-lite` 仍可正常调用。若请求最终仍失败，网关会按 `acquire_fail_fast` / 等待预算返回 429 或错误，不会无限挂起。
 
 ### `content` 返回空串
 
-`deepseek-v4-flash` 是推理模型，`reasoning_content` 与 `content` **共用
+`deepseek-flash` 是推理模型，`reasoning_content` 与 `content` **共用
 `max_tokens` 预算**：预算被思考过程吃光时 `content` 就是空的（`finish_reason: "length"`）。
 把 `max_tokens` 调到 **500 以上**；网关检测到这种空回复时也会打一条警告日志。
 
@@ -647,7 +568,7 @@ curl https://token.sensenova.cn/v1/chat/completions \
   只认 `--token`。签发用户 Key 后若仍未设 `--token`，控制台会给出醒目提示。
 - `subkeys.json` 含用户 Key 明文密钥，与 `config.json` 同级存放，同样**不要提交 / 外发**；
   删除某个用户 Key 后，其历史用量明细仍保留在该文件中（用作审计）。
-- `deepseek-v4-flash` 是推理模型，`reasoning_content` 与 `content` 共用 `max_tokens` 预算，
+- `deepseek-flash` 是推理模型，`reasoning_content` 与 `content` 共用 `max_tokens` 预算，
   **建议不低于 500**，否则 `content` 会返回空串。
 
 ## 合规与免责声明
@@ -677,7 +598,7 @@ curl https://token.sensenova.cn/v1/chat/completions \
 
 ```
 st_rotator/
-├── keypool.py      # ★ 核心：Key 池调度、冷却、RPM 窗口、统计
+├── keypool.py      # ★ 核心：Key 池调度、429 分型、模型级冷却、RPS/RPM 窗口、统计
 ├── client.py       # ★ 核心：错误分类、轮换重试、流式/原始 chunk 透传
 ├── proxy.py        # ★ 本地 OpenAI 兼容网关（管理 Token / 用户 Key 双鉴权 + 按用户 Key 记用量）
 ├── ui.py           # ★ 控制台后端：状态快照、写操作、路由（含用户 Key 管理接口）
@@ -704,7 +625,13 @@ packaging/          # 打包（单 exe：build.py 构建脚本、entry.py 入口
 
 ## 历史版本
 
-- **v3.1.0（当前）**：**支持生图模型与 `/v1/*` 通用接口原样透传（同步自 `dsh-sensenova-pool` v1.3.0）。**
+- **未发布 · 2026-12-24 429 复测与路由更新（当前工作区）**：
+  - 重新实测当前上游：账号 RPS 约 5 req/s；`EndpointTPMExceeded` 与 `resource pool instance tpm exhausted` 是模型级软限流；无效 Key 已返回 401；旧 `rpm_limit=2` / 固定 60s 窗口 / 统一 30→60→90s 冷却过时。详见 [复测记录](docs/429-recheck-2026-12-24.md)。
+  - 429 细分为 `rps` / `tpm` / `pool_tpm` / `unknown`，RPS 只做账号级约 1s 暂停，TPM/资源池只冷却“账号 + 当前模型”（5→10→20→30s），同账号其它模型继续可用；已知 429 不再惩罚全局 AIMD。
+  - 新增账号级 `rps_limit` 本地削峰（示例默认 4）；默认调度策略改为 `adaptive`，优先避开当前模型连续 429 的账号，再按在途分散。
+  - 移除 `flash_lite_exchange`（推广池烧点）、`model_filter.hidden`、已下线模型的策略/默认值、`sensenova-6.8-flash` 本地元数据覆盖和 429 鉴权猜测。默认模型更新为 `deepseek-flash`。
+  - 离线回归新增 `tests/test_rate_limit_routing.py`；同步更新模型策略、配置示例与文档。
+- **v3.1.0（最近发布版）**：**支持生图模型与 `/v1/*` 通用接口原样透传（同步自 `dsh-sensenova-pool` v1.3.0）。**
   - **生图与 `/v1/*` 通用透传**：除 `/v1/chat/completions` 与 `/v1/models` 外，现完整支持 `sensenova-u1.5-lite` 等生图模型使用的 `/v1/images/generations`、`/v1/images/edits`、`/v1/images/variations` 及其他合法 `/v1/*` 端点（支持 `GET` / `HEAD` / `POST` / `PUT` / `PATCH` / `DELETE`），均走多 Key 轮换池。
   - **原样请求体与多格式兼容**：透传路径直接转发原始字节与 `Content-Type`，同时兼容商汤 JSON（`images` / `image_url` / `watermark` / `prompt_extend` 等）与 `multipart/form-data` 二进制表单上传，不经对话请求体清洗；响应原样透传状态码、二进制内容、HEAD/204 与 `text/event-stream` 流式数据（请求体上限提升至 64 MiB）。
   - **生图独立超时保护**：`/v1/images/*` 默认单次上游读超时至少 **180 秒**（可通过配置项 `image_timeout` 覆盖），避免高分辨率生图/图生图被对话默认的 60 秒超时误杀并触发重复重试。

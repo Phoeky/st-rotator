@@ -29,7 +29,7 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 def main() -> int:
     print("[1] 清洗：content 为 null")
     payload = {
-        "model": "deepseek-v4-flash",
+        "model": "deepseek-flash",
         "max_tokens": 32,
         "messages": [
             {"role": "user", "content": None},

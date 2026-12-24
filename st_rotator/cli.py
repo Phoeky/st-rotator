@@ -106,8 +106,8 @@ def cmd_demo(args: argparse.Namespace) -> int:
     rotator, upstream = build_demo_rotator(logger=lambda m: logs.append(m))
 
     print("模拟上游已就绪：")
-    print("  - sk-demo-A2  持续被限流（429 + Retry-After）")
-    print("  - sk-demo-B2  鉴权失败但伪装成 429（检验失效识别）")
+    print("  - sk-demo-A2  模型 TPM 持续耗尽（429 resource pool instance tpm exhausted）")
+    print("  - sk-demo-B2  短暂撞账号 RPS（429 rps exhausted，两次后恢复）")
     print("  - sk-demo-C1  坏凭据（401）")
     print("  - 另有 12% 的随机 429 抖动")
     print("限速：自适应 AIMD，从 20 req/s 起步，撞 429 就降速，干净久了再提速")
@@ -210,7 +210,7 @@ def _run_bench(
 ) -> dict[str, Any]:
     """并发打请求，统计成功率与延迟分布。
 
-    注意：``max_tokens`` 默认给一个较小的值。推理模型（如 deepseek-v4-flash）会先写
+    注意：``max_tokens`` 默认给一个较小的值。推理模型（如 deepseek-flash）会先写
     ``reasoning_content``，不设上限时单请求可能要跑十几秒，那样量到的是**模型生成速度**
     而不是**限流容量**。做容量评估必须把输出压到很短。
     """

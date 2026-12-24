@@ -55,14 +55,14 @@ class Trap:
         if path.endswith("messages"):
             payload = {
                 "id": "msg_test", "type": "message", "role": "assistant",
-                "model": "deepseek-v4-flash",
+                "model": "deepseek-flash",
                 "content": [{"type": "text", "text": "ok"}],
                 "stop_reason": "end_turn",
                 "usage": {"input_tokens": 1, "output_tokens": 1,
                           "cache_read_input_tokens": 0},
             }
         else:
-            payload = {"object": "list", "data": [{"id": "deepseek-v4-flash", "object": "model"}]}
+            payload = {"object": "list", "data": [{"id": "deepseek-flash", "object": "model"}]}
         return Response(200, {"Content-Type": "application/json"},
                         json.dumps(payload).encode())
 
@@ -70,7 +70,7 @@ class Trap:
 def build(trap: Trap):
     cfg = Config(
         base_url="https://token.sensenova.cn/v1",
-        default_model="deepseek-v4-flash",
+        default_model="deepseek-flash",
         accounts=[AccountConfig(name="a1", api_keys=["sk-upstream-1"], max_concurrency=4)],
         cooldown=CooldownConfig(base=1.0, factor=2.0, max=8.0, jitter=0.0),
         max_attempts=2,
@@ -112,7 +112,7 @@ def main() -> int:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"gateway 127.0.0.1:{port}（假上游）\n")
 
-    msg = {"model": "deepseek-v4-flash", "max_tokens": 16,
+    msg = {"model": "deepseek-flash", "max_tokens": 16,
            "messages": [{"role": "user", "content": "hi"}]}
 
     print("[1] 凭据头绝不透传（Anthropic 路径 / x-api-key）")
@@ -142,7 +142,7 @@ def main() -> int:
     with trap.lock:
         trap.calls.clear()
     st, body = post(port, "/v1/chat/completions",
-                    {"model": "deepseek-v4-flash",
+                    {"model": "deepseek-flash",
                      "messages": [{"role": "user", "content": "hi"}]},
                     {"Authorization": f"Bearer {GATEWAY_TOKEN}",
                      "x-api-key": GATEWAY_TOKEN, "content-type": "application/json"})
@@ -184,7 +184,7 @@ def main() -> int:
     print("\n[5] Anthropic 清洗生效")
     with trap.lock:
         trap.calls.clear()
-    dirty = {"model": "deepseek-v4-flash", "max_tokens": 16,
+    dirty = {"model": "deepseek-flash", "max_tokens": 16,
              "messages": [{"role": "user", "content": "hi"},
                           {"role": "assistant", "content": None}]}
     st, body = post(port, "/anthropic/v1/messages", dirty,
@@ -198,7 +198,7 @@ def main() -> int:
 
     print("\n[6] OpenAI /v1 通道不受影响")
     st, body = post(port, "/v1/chat/completions",
-                    {"model": "deepseek-v4-flash",
+                    {"model": "deepseek-flash",
                      "messages": [{"role": "user", "content": "hi"}]},
                     {"Authorization": f"Bearer {GATEWAY_TOKEN}",
                      "content-type": "application/json"})

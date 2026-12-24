@@ -187,7 +187,7 @@ class PassthroughGatewayHandlerTest(unittest.TestCase):
         # 1) 文生图 JSON 透传 + 429 自动换 Key 重发 + 180s 默认生图超时
         gen_payload = json.dumps(
             {
-                "model": "sensenova-u1.5-lite",
+                "model": "sensenova-u1.6-lite",
                 "prompt": "a red panda in watercolor",
                 "size": "1024x1024",
                 "watermark": False,
@@ -214,7 +214,7 @@ class PassthroughGatewayHandlerTest(unittest.TestCase):
         # 2) 商汤图生图 JSON 原样字节透传（保留 images / image_url / watermark）
         edit_json = json.dumps(
             {
-                "model": "sensenova-u1.5-lite",
+                "model": "sensenova-u1.6-lite",
                 "prompt": "make sky sunset",
                 "images": [{"image_url": "data:image/png;base64,iVBORw0KGgo="}],
                 "watermark": False,
@@ -237,7 +237,7 @@ class PassthroughGatewayHandlerTest(unittest.TestCase):
         multipart_body = (
             f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="model"\r\n\r\n'
-            f"sensenova-u1.5-lite\r\n"
+            f"sensenova-u1.6-lite\r\n"
             f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="image"; filename="ref.png"\r\n'
             f"Content-Type: image/png\r\n\r\n"
@@ -321,7 +321,7 @@ class PassthroughGatewayHandlerTest(unittest.TestCase):
             "POST",
             "/v1/images/generations",
             headers={"Authorization": f"Bearer {GATEWAY_TOKEN}", "Content-Type": "application/json"},
-            body=json.dumps({"model": "sensenova-u1.5-lite", "prompt": "cat"}).encode(),
+            body=json.dumps({"model": "sensenova-u1.6-lite", "prompt": "cat"}).encode(),
         )
         self.assertEqual(st, 429)
         self.assertIn("retry-after", hdrs)
@@ -337,7 +337,7 @@ class PassthroughGatewayHandlerTest(unittest.TestCase):
         cfg = Config(
             base_url="https://token.sensenova.cn/v1",
             accounts=[AccountConfig(name="a1", api_keys=["sk-1"])],
-            model_filter=ModelFilterConfig(available=["sensenova-u1.5-lite"]),
+            model_filter=ModelFilterConfig(available=["sensenova-u1.6-lite"]),
         )
         _, port = self._start_gateway(cfg, ok_upstream)
         auth = {"Authorization": f"Bearer {GATEWAY_TOKEN}"}
@@ -372,7 +372,7 @@ class PassthroughGatewayHandlerTest(unittest.TestCase):
         self.assertEqual(len(seen), 0)
 
         # 允许的模型正常放行
-        ok_mp = bad_mp.replace(b"blocked-model", b"sensenova-u1.5-lite")
+        ok_mp = bad_mp.replace(b"blocked-model", b"sensenova-u1.6-lite")
         st, _, _ = raw_http_request(
             port,
             "POST",
@@ -464,7 +464,7 @@ class RealSocketTimeoutAndSseTest(unittest.TestCase):
             "POST",
             "/v1/images/generations",
             headers=auth,
-            body=json.dumps({"model": "sensenova-u1.5-lite", "prompt": "4k landscape"}).encode(),
+            body=json.dumps({"model": "sensenova-u1.6-lite", "prompt": "4k landscape"}).encode(),
         )
         self.assertEqual(st, 200)
         self.assertIn("ok.png", body.decode("utf-8"))
@@ -475,7 +475,7 @@ class RealSocketTimeoutAndSseTest(unittest.TestCase):
             "POST",
             "/v1/responses",
             headers=auth,
-            body=json.dumps({"model": "deepseek-v4-flash", "stream": True, "input": "hi"}).encode(),
+            body=json.dumps({"model": "deepseek-flash", "stream": True, "input": "hi"}).encode(),
         )
         self.assertEqual(st, 200)
         self.assertIn("text/event-stream", hdrs.get("content-type", ""))

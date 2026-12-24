@@ -18,7 +18,14 @@
     python -m st_rotator ui
 """
 
-from .client import StRotator, classify, extract_error, parse_retry_after
+from .client import (
+    RateLimitInfo,
+    StRotator,
+    classify,
+    classify_rate_limit,
+    extract_error,
+    parse_retry_after,
+)
 from .config import AccountConfig, Config, ConfigStore, CooldownConfig, RateControlConfig
 from .errors import (
     AllKeysInvalid,
@@ -56,6 +63,7 @@ __all__ = [
     "NetworkError",
     "NoAvailableKey",
     "RateControlConfig",
+    "RateLimitInfo",
     "RateLimiter",
     "Request",
     "Response",
@@ -68,6 +76,7 @@ __all__ = [
     "__version__",
     "build_logger",
     "classify",
+    "classify_rate_limit",
     "create_server",
     "extract_error",
     "key_id",

@@ -2,9 +2,9 @@
 
 关键设计
 --------
-* **错误分类先于重试**。429 不一定是限流——商汤有实测案例把鉴权失败也返回成 429。
-  所以 429 会先看响应体里有没有鉴权类关键词，有就按"失效 Key"处理，避免在坏 Key
-  上无限轮换。
+* **429 先分型再路由**。2026-12-24 复测：鉴权失败已统一返回 401；429 则分为
+  账号级 RPS 瞬时耗尽、端点 TPM、资源池 TPM。RPS 只短暂停，TPM 按模型隔离，
+  不再用同一条长冷却把所有 429 和所有模型一起封死。
 * **重试换 Key，退避不叠加**。每次重试都从池里取当前最优 Key（被限流的自然被跳过），
   同时在客户端侧叠加一层短退避，防止把池里的 Key 一起打爆。
 * **流式不重复输出**。流式响应一旦开始吐字就视为成功，中断时直接抛错而不是重试。
@@ -12,13 +12,12 @@
 
 from __future__ import annotations
 
-import gc
 import json
 import random
 import re
 import threading
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
@@ -43,7 +42,7 @@ from .errors import (
 )
 from .keypool import ApiKey, KeyPool, mask_key
 from .limiter import AdaptiveRateLimiter, RateLimiter
-from .model_policy import apply_chat_model_policy, patch_model_metadata
+from .model_policy import apply_chat_model_policy
 import http.client
 from .transport import HttpClient, NetworkError, Response, StreamResponse
 
@@ -51,7 +50,7 @@ from .transport import HttpClient, NetworkError, Response, StreamResponse
 RETRYABLE_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504, 522, 524})
 # 凭据类错误
 AUTH_STATUS = frozenset({401, 403})
-# 429 响应体里出现这些词，说明其实是鉴权/账号问题，而非限流
+# 403 响应体里出现这些词才判为凭据失效；429 已不再做鉴权猜测（实测无效 Key 返回 401）
 AUTH_HINTS = (
     "invalid api key", "invalid_api_key", "invalid apikey", "api key is invalid",
     "unauthorized", "authentication failed", "authentication_error",
@@ -84,6 +83,15 @@ MODEL_UNAVAILABLE_HINTS = (
 
 _RETRY_AFTER_BODY = re.compile(r'"retry_?after"?\s*[:=]\s*"?(\d+(?:\.\d+)?)', re.I)
 _RETRY_AFTER_CN = re.compile(r"(\d+(?:\.\d+)?)\s*(?:秒|s)\s*(?:后|之后)", re.I)
+
+
+@dataclass(frozen=True)
+class RateLimitInfo:
+    """429 响应的细分类型。"""
+
+    kind: str  # rps | tpm | pool_tpm | unknown
+    message: str = ""
+    code: str = ""
 
 
 def is_image_path(path: str) -> bool:
@@ -128,124 +136,6 @@ class PassthroughStream:
     def __exit__(self, *exc_info: object) -> None:
         self.close()
 
-# ------------------------------------------------------------ 智能一换一
-# 模块级状态（进程内共享）：触发节流 + 全局并发护栏
-_FX_LOCK = threading.Lock()
-_FX_LAST: dict[str, float] = {}
-_FX_ACTIVE = 0
-
-# 噪声图按尺寸进程级共享——烧点请求体动辄数 MB，反复生成会让 glibc 堆碎片化、
-# RSS 只涨不降（实测一波烧点 37MB→200MB 不回落）；同尺寸图生成一次重复用即可。
-_FX_IMG_CACHE: dict[int, str] = {}
-# 带图请求体每发约 1MB×N 图，是唯一的内存大头：全局限 8 个在飞，防多账号同烧时 OOM
-_FX_IMG_SEM = threading.Semaphore(8)
-
-
-def _noise_png_b64(size: int) -> str:
-    """生成 size×size 随机噪声 PNG 的 base64（纯标准库；按尺寸缓存，避免重复分配 MB 级缓冲）。
-
-    噪声几乎不可压缩，能保证视觉模型按高分辨率图片计费——这正是烧点的目的。
-    """
-    cached = _FX_IMG_CACHE.get(size)
-    if cached is not None:
-        return cached
-    import base64
-    import os
-    import struct
-    import zlib
-
-    def chunk(tag: bytes, data: bytes) -> bytes:
-        return (
-            struct.pack(">I", len(data))
-            + tag
-            + data
-            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-        )
-
-    raw = b"".join(b"\x00" + os.urandom(size * 3) for _ in range(size))
-    png = (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
-        + chunk(b"IDAT", zlib.compress(raw, 1))
-        + chunk(b"IEND", b"")
-    )
-    b64 = base64.b64encode(png).decode("ascii")
-    with _FX_LOCK:
-        if len(_FX_IMG_CACHE) < 8:  # 最多缓存 8 种尺寸，防无界
-            _FX_IMG_CACHE[size] = b64
-        return _FX_IMG_CACHE.get(size, b64)
-
-
-# ------------------------------------------------------------ 内存看门人
-# CPython 持有已释放的 arena 不还给 OS（glibc 堆碎片化后 RSS 只涨不降，
-# 烧点这类 MB 级瞬时分配会把网关进程的 RSS 顶上去——实测一波烧点 37MB→200MB）。
-# 定期 gc + malloc_trim 可以把空闲堆页真正还给内核；非 glibc 平台自动静默跳过。
-_JANITOR_STARTED = False
-
-
-# ------------------------------------------------------------ 服务优先（烧点让路）
-# 小内存设备上，烧点与用户请求抢 CPU/内存/网络会直接把 TTFT 拖到几十秒。
-# 网关每处理一个用户请求就 +1，烧点在发请求前先看这个计数：有人在等就先让路。
-_SERVE_LOCK = threading.Lock()
-_SERVE_INFLIGHT = 0
-
-
-def note_serve_begin() -> None:
-    """网关开始处理一个用户请求（烧点据此让路）。"""
-    global _SERVE_INFLIGHT
-    with _SERVE_LOCK:
-        _SERVE_INFLIGHT += 1
-
-
-def note_serve_end() -> None:
-    """用户请求处理结束。"""
-    global _SERVE_INFLIGHT
-    with _SERVE_LOCK:
-        _SERVE_INFLIGHT = max(0, _SERVE_INFLIGHT - 1)
-
-
-def serve_inflight() -> int:
-    with _SERVE_LOCK:
-        return _SERVE_INFLIGHT
-
-
-def available_mb() -> float | None:
-    """Linux 下返回 /proc/meminfo 的 MemAvailable（MB）；其他平台返回 None。"""
-    try:
-        with open("/proc/meminfo", "r", encoding="ascii") as fh:
-            for line in fh:
-                if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) / 1024.0
-    except (OSError, ValueError, IndexError):
-        return None
-    return None
-
-
-def _start_janitor() -> None:
-    global _JANITOR_STARTED
-    if _JANITOR_STARTED:
-        return
-    _JANITOR_STARTED = True
-    try:
-        import ctypes
-
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    except OSError:
-        libc = None  # Windows / macOS：obmalloc  arenas 保留，但无 trim 可用
-
-    def loop() -> None:
-        while True:
-            time.sleep(60)
-            try:
-                gc.collect()
-                if libc is not None:
-                    libc.malloc_trim(64 * 1024)
-            except Exception:
-                pass
-
-    threading.Thread(target=loop, daemon=True, name="mem-janitor").start()
-
-
 def safe_text(response: Response | StreamResponse) -> str:
     """安全读取响应体文本（流式响应会顺带读完并归还连接）。"""
     try:
@@ -280,6 +170,47 @@ def parse_retry_after(response: Response | StreamResponse, body: str = "") -> fl
     return None
 
 
+def classify_rate_limit(response: Response | StreamResponse, body: str) -> RateLimitInfo:
+    """把 429 细分为 rps / tpm / pool_tpm / unknown。
+
+    2026-12-24 对商汤实测到的原文：
+
+    * ``{"error":{"message":"rps exhausted","type":"quota_exceeded_error","code":"8"}}``
+    * ``{"error":{"message":"resource pool instance tpm exhausted","type":"quota_exceeded_error","code":"8"}}``
+    * ``{"error":{"message":"inference exceeds tpm/rpm limit","type":"rate_limit_error",
+      "code":"RateLimitExceeded.EndpointTPMExceeded"}}``
+    """
+    message = ""
+    code = ""
+    try:
+        data = json.loads(body or "{}")
+    except (json.JSONDecodeError, TypeError):
+        data = None
+    if isinstance(data, dict):
+        err = data.get("error")
+        if isinstance(err, dict):
+            message = str(err.get("message") or "")
+            code = str(err.get("code") or "")
+        elif isinstance(err, str):
+            message = err
+        if not message:
+            message = str(data.get("message") or "")
+    if not message:
+        message = extract_error(body)
+    lowered = f"{message} {code}".lower()
+    if "rps" in lowered and ("exhaust" in lowered or "limit" in lowered or "rate" in lowered):
+        kind = "rps"
+    elif "resource pool" in lowered or "pool instance" in lowered:
+        kind = "pool_tpm"
+    elif "endpointtpmexceeded" in lowered or "tpm/rpm" in lowered or "tpm" in lowered:
+        kind = "tpm"
+    elif "endpointrpmexceeded" in lowered or "rpm" in lowered:
+        kind = "tpm"
+    else:
+        kind = "unknown"
+    return RateLimitInfo(kind=kind, message=message[:300], code=code[:120])
+
+
 def classify(response: Response | StreamResponse, body: str) -> tuple[str, float | None]:
     """把响应归类为 ok / retry / invalid / fatal / model。
 
@@ -306,10 +237,6 @@ def classify(response: Response | StreamResponse, body: str) -> tuple[str, float
             return "model", None
         return "invalid", None
     if status == 429:
-        lowered = (body or "").lower()
-        if any(hint in lowered for hint in AUTH_HINTS):
-            # 商汤部分网关会用 429 表达鉴权失败，必须识别出来
-            return "invalid", None
         return "retry", parse_retry_after(response, body)
     if status in RETRYABLE_STATUS:
         return "retry", parse_retry_after(response, body)
@@ -358,7 +285,6 @@ def _parse_model_list(payload: Any) -> list[dict[str, Any]]:
         model_id = item.get("id") or item.get("name")
         if not model_id:
             continue
-        item = patch_model_metadata(item)
         models.append({
             "id": str(model_id),
             "name": str(item.get("name") or model_id),
@@ -424,7 +350,6 @@ class StRotator:
         # 一个客户端请求可能因为 429 变成好几次上游尝试，这个比值就是轮换的成本。
         self._attempts_lock = threading.Lock()
         self._upstream_attempts = 0
-        _start_janitor()
 
     # ------------------------------------------------------------ 生命周期（内存）
 
@@ -716,6 +641,7 @@ class StRotator:
         *,
         account: str | None = None,
         rpm_limit: int | None = None,
+        rps_limit: int | None = None,
         max_concurrency: int = 16,
         weight: float = 1.0,
     ) -> ApiKey:
@@ -725,6 +651,7 @@ class StRotator:
             key,
             acct_name,
             rpm_limit=rpm_limit,
+            rps_limit=rps_limit,
             max_concurrency=max_concurrency,
             weight=weight,
         )
@@ -742,6 +669,7 @@ class StRotator:
                     name=acct_name,
                     api_keys=[key],
                     rpm_limit=rpm_limit,
+                    rps_limit=rps_limit,
                     max_concurrency=max_concurrency,
                     weight=weight,
                 )
@@ -848,8 +776,7 @@ class StRotator:
         """供路由层拦截：模型不在可用白名单时返回拒绝原因，放行返回 ``None``。
 
         ``available`` 白名单是**真拦截**：点名未列出模型（或未点名但默认模型
-        不在白名单内）的请求，网关照旧版 hidden 时代那样转发给上游了——
-        这里直接给出可读的拒绝文案，由网关返回 400。
+        不在白名单内的请求直接给出可读的拒绝文案，由网关返回 400。
         """
         flt = self.model_filter()
         if flt is None or not flt.available:
@@ -905,7 +832,7 @@ class StRotator:
                 continue
             if not self.is_model_allowed(str(model_id or "")):
                 continue
-            kept.append(patch_model_metadata(item) if isinstance(item, dict) else item)
+            kept.append(item)
         if kept == data:
             return payload
         filtered = dict(payload)
@@ -1022,199 +949,6 @@ class StRotator:
             return {"x-api-key": key.key}
         return {"Authorization": f"Bearer {key.key}"}
 
-    # ------------------------------------------------------------ 智能一换一
-
-    def _maybe_flash_lite_exchange(self, key: ApiKey, detail: str = "") -> None:
-        """账号被判"套餐耗尽冷却"后，自动烧该账号的推广池积分换通用池额度。
-
-        只在错误明确是"额度耗尽"（entitlement/quota/耗尽）时触发；"模型不在套餐"
-        （账号从未开过该模型）烧了也白烧，不触发。
-        同账号有最小触发间隔 + 全局并发护栏，防止多请求并发把触发打成螺旋。
-        """
-        fx = getattr(self.config, "flash_lite_exchange", None)
-        if fx is None or not fx.enabled:
-            return
-        text = (detail or "").lower()
-        if text and not any(k in text for k in ("entitlement", "quota", "exhaust", "额度", "耗尽")):
-            return
-        # 内存护栏：小内存设备上宁可晚点换额度，也不能把整机拖死
-        avail = available_mb()
-        if avail is not None and 0 < fx.min_available_mb and avail < fx.min_available_mb:
-            self._log(f"[一换一] {key.account} 可用内存仅 {avail:.0f}MB < {fx.min_available_mb:.0f}MB，跳过烧点")
-            return
-        global _FX_ACTIVE
-        now = time.time()
-        with _FX_LOCK:
-            last = _FX_LAST.get(key.account, 0.0)
-            if now - last < fx.min_interval_s:
-                return
-            if _FX_ACTIVE >= max(1, fx.max_workers):
-                self._log(f"[一换一] {key.account} 触发过频（全局 {_FX_ACTIVE} 个任务在烧），跳过")
-                return
-            _FX_LAST[key.account] = now
-        threading.Thread(
-            target=self._flash_lite_burn, args=(key, fx), daemon=True, name=f"fx-{key.account}"
-        ).start()
-
-    def _flash_lite_burn(self, key: ApiKey, fx: Any) -> None:
-        """烧点任务本体（后台线程，不阻塞正常流量）。
-
-        循环烧到三种结局之一：
-        1. 探测请求确认通用池已回补 → 立即复活账号、收工（目标达成）
-        2. 套餐冷却窗口（cooldown.model_unavailable）到期 → 收工，交给正常复探
-        3. 推广池积分也耗尽（429 entitlement）→ 收工，不硬烧
-        """
-        global _FX_ACTIVE
-        with _FX_LOCK:
-            _FX_ACTIVE += 1
-        try:
-            cooldown_s = max(60.0, float(self.config.cooldown.model_unavailable))
-            deadline = time.time() + cooldown_s
-            self._log(
-                f"[一换一] {key.masked}({key.account}) 套餐耗尽，开始持续烧 {fx.model} 换通用池"
-                f"（窗口 {cooldown_s:.0f}s / 上限 {fx.requests_per_trigger} 发 / 并发 {fx.concurrency}）…"
-            )
-            stop = threading.Event()  # 硬停止信号（推广池耗尽 / 网络异常）
-            done = 0
-            lock = threading.Lock()
-            images_b64: list[str] | None = None  # 本任务的图组（首次用到时一次性生成）
-
-            def ensure_images() -> list[str]:
-                nonlocal images_b64
-                with lock:
-                    if images_b64 is None:
-                        n = max(1, fx.multi_image_count)
-                        images_b64 = [_noise_png_b64(fx.image_size) for _ in range(n)]
-                    return images_b64
-
-            def one(i: int) -> str:
-                """单发烧点。返回 'ok' / 'soft429' / 'stop' / 'err'。"""
-                nonlocal done
-                if stop.is_set():
-                    return "stop"
-                if fx.image_enabled and i % 2 == 1:
-                    imgs = ensure_images()
-                    content: Any = [{"type": "text", "text": "请逐一详细描述这些图片的内容，不少于300字。"}]
-                    content += [
-                        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}}
-                        for b64 in imgs
-                    ]
-                    max_tok = min(fx.long_text_max_tokens, 1024)  # 图请求输出小，省时间
-                else:
-                    content = fx.long_text_prompt
-                    max_tok = fx.long_text_max_tokens
-                payload = {
-                    "model": fx.model,
-                    "messages": [{"role": "user", "content": content}],
-                    "max_tokens": max_tok,
-                    "stream": False,
-                }
-                is_img = isinstance(content, list)
-                # 服务优先：有用户请求在途就先让路（最多等 8s，避免烧点被彻底饿死）
-                if fx.yield_to_serve:
-                    waited = 0.0
-                    while serve_inflight() > 0 and not stop.is_set() and waited < 8.0:
-                        time.sleep(0.3)
-                        waited += 0.3
-                if is_img:
-                    _FX_IMG_SEM.acquire()  # 大图请求进限流闸，防瞬时内存峰值
-                try:
-                    resp = self._client.request("POST", "/chat/completions", json_body=payload, headers=self._auth(key))
-                    if resp.status == 200:
-                        try:
-                            usage = (resp.json() or {}).get("usage") or {}
-                        except Exception:
-                            usage = {}
-                        with lock:
-                            done += 1
-                        n_img = len(content) - 1 if isinstance(content, list) else 0
-                        self._log(
-                            f"[一换一] {key.account} 第 {i + 1} 发烧点完成"
-                            f"（{'%d图' % n_img if n_img else '长文'}，总耗≈{usage.get('total_tokens', '?')} tokens，累计 {done}）"
-                        )
-                        return "ok"
-                    if resp.status == 429:
-                        low = safe_text(resp).lower()
-                        if any(k in low for k in ("entitlement", "quota", "exhaust", "额度", "耗尽")):
-                            self._log(f"[一换一] {key.account} 推广池额度也耗尽（429 entitlement），本轮停止")
-                            stop.set()
-                            return "stop"
-                        return "soft429"  # 分钟级 TPM 窗口：额度还在，放慢即可
-                    self._log(f"[一换一] {key.account} 烧点失败 HTTP {resp.status}: {safe_text(resp)[:120]}")
-                    return "err"
-                except Exception as exc:  # 后台任务，异常不外抛
-                    self._log(f"[一换一] {key.account} 烧点异常: {type(exc).__name__}: {exc}")
-                    stop.set()
-                    return "stop"
-                finally:
-                    if is_img:
-                        _FX_IMG_SEM.release()
-
-            def probe_recovered() -> bool:
-                """用默认模型发一个极小请求，探测通用池是否已回补。"""
-                payload = {
-                    "model": self.config.default_model,
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "max_tokens": 8,
-                    "stream": False,
-                }
-                try:
-                    resp = self._client.request("POST", "/chat/completions", json_body=payload, headers=self._auth(key))
-                    return resp.status == 200
-                except Exception:
-                    return False
-
-            round_i = 0
-            recovered = False
-            last_mem_warn = 0.0
-            while not stop.is_set() and time.time() < deadline and done < fx.requests_per_trigger:
-                # 内存护栏：内存吃紧就先歇着（小内存设备保命优先，别把整机拖死）
-                avail = available_mb()
-                if avail is not None and 0 < fx.min_available_mb and avail < fx.min_available_mb:
-                    if time.time() - last_mem_warn > 60:  # 每分钟最多提示一次，别刷日志
-                        self._log(f"[一换一] {key.account} 可用内存 {avail:.0f}MB 偏低，暂停烧点等待内存回收")
-                        last_mem_warn = time.time()
-                    time.sleep(10)
-                    continue
-                # 服务优先：有用户请求在途就让路，避免抢 CPU/网络把首字延迟拖长
-                if fx.yield_to_serve and serve_inflight() > 0:
-                    time.sleep(1.0)
-                    continue
-                # 每轮并发打一小批
-                batch = min(max(1, fx.concurrency), fx.requests_per_trigger - done)
-                threads = []
-                for _ in range(batch):
-                    if stop.is_set() or time.time() >= deadline:
-                        break
-                    t = threading.Thread(target=one, args=(round_i,), daemon=True)
-                    threads.append(t)
-                    t.start()
-                    round_i += 1
-                for t in threads:
-                    t.join()
-
-                # 每轮结束探测一次：通用池回补了就提前收工 + 立即复活账号
-                if probe_recovered():
-                    self._log(f"[一换一] {key.account} 通用池已回补，提前结束烧点 ✅")
-                    try:
-                        self.pool.report_success(key, latency=0.0)  # 顺带清掉冷却，立刻可用
-                    except Exception:
-                        pass
-                    recovered = True
-                    break
-                # 暴力烧点：正常时立刻下一轮；只有撞推广池窗口限流（soft429）才在 one() 里自行降速
-
-            if not recovered and time.time() >= deadline:
-                self._log(f"[一换一] {key.account} 冷却窗口到期，结束烧点（成功 {done} 发，等待正常复探）")
-            elif not recovered:
-                self._log(f"[一换一] {key.account} 结束烧点，成功 {done} 发")
-        finally:
-            images_b64 = None  # 确定性释放 MB 级图组，别等 GC
-            gc.collect()
-            with _FX_LOCK:
-                _FX_ACTIVE -= 1
-
-
     def _remaining(self, started_at: float, budget: float | None) -> float | None:
         """单请求剩余等待预算；None 表示不设上限。"""
         if budget is None:
@@ -1239,7 +973,7 @@ class StRotator:
     def _warn_if_reasoning_ate_budget(self, result: Any) -> None:
         """推理模型的坑：max_tokens 太小会被 reasoning_content 吃光，content 返回空串。
 
-        ``deepseek-v4-flash`` 这类推理模型先输出 ``reasoning_content`` 再输出 ``content``，
+        ``deepseek-flash`` 这类推理模型先输出 ``reasoning_content`` 再输出 ``content``，
         两者共用 ``max_tokens`` 预算。如果预算不够，就会拿到空回复 + ``finish_reason=length``。
         这不算错误，但排查起来很费时间，所以主动提示一句。
         """
@@ -1261,6 +995,46 @@ class StRotator:
                 f"[警告] content 为空：{reasoning} 个 token 全部被 reasoning_content 消耗，"
                 f"请调大 max_tokens（推理模型需要额外预算）"
             )
+
+    @staticmethod
+    def _model_for_payload(payload: Any) -> str:
+        if isinstance(payload, Mapping):
+            value = payload.get("model")
+            return value.strip() if isinstance(value, str) else ""
+        return ""
+
+    @classmethod
+    def _model_for_raw(cls, json_body: Any, raw_body: bytes | None) -> str:
+        model = cls._model_for_payload(json_body)
+        if not model and raw_body and raw_body.lstrip()[:1] == b"{":
+            try:
+                model = cls._model_for_payload(json.loads(raw_body))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                model = ""
+        return model
+
+    def _record_rate_limit(
+        self,
+        key: ApiKey,
+        response: Response | StreamResponse,
+        body: str,
+        retry_after: float | None,
+        model: str,
+    ) -> tuple[RateLimitInfo, float]:
+        """429 分型 → 写入模型级/账号级状态 → 仅未知类型才惩罚全局 AIMD。"""
+        info = classify_rate_limit(response, body)
+        delay = self.pool.report_rate_limit(
+            key, retry_after, model=model, kind=info.kind
+        )
+        if info.kind == "unknown":
+            # 已知的 RPS / 模型级 TPM 不是“全局限速太高”的证据；惩罚全局速率
+            # 会让一个账号的局部抖动拖慢所有账号。
+            self.limiter.on_rate_limited()
+        self._log(
+            f"[限流] {key.masked}({key.account}) 429 {info.kind}"
+            f"[{model or '-'}]，暂停 {delay:.1f}s"
+        )
+        return info, delay
 
     # ------------------------------------------------------------ 内部：非流式
 
@@ -1284,6 +1058,7 @@ class StRotator:
         budget = self.config.max_total_wait or None
         if budget is not None and req_timeout > budget:
             budget = req_timeout
+        model = self._model_for_payload(payload)
 
         for attempt in range(1, max_attempts + 1):
             remaining = self._remaining(started_at, budget)
@@ -1306,6 +1081,7 @@ class StRotator:
                     exclude=excluded,
                     timeout=self._acquire_timeout(remaining),
                     fail_fast=self.config.acquire_fail_fast,
+                    model=model,
                 )
             except AllKeysInvalid:
                 self.limiter.refund()
@@ -1329,7 +1105,7 @@ class StRotator:
                 action, retry_after = classify(response, body)
 
                 if action == "ok":
-                    self.pool.report_success(key, latency=self._clock() - started)
+                    self.pool.report_success(key, latency=self._clock() - started, model=model)
                     self.limiter.on_success()
                     result = response.json()
                     self._warn_if_reasoning_ate_budget(result)
@@ -1344,19 +1120,17 @@ class StRotator:
                 elif action == "model":
                     # 模型不在当前 Key 的套餐：Key 本身是好的，绝不能标记失效。
                     # 本轮排除这把、换下一把试试（不同账号套餐可能不同）；
-                    # 同时给该账号一个中短冷却，避免后续请求反复白打（额度按小时补充，
-                    # 冷却到期自动复探）；若开启智能一换一，后台烧推广池加速回补。
+                    # 冷却只作用于“账号 + 当前模型”，其它模型不受影响。
                     # 若所有 Key 都报模型不可用，直接透传上游错误，不空等。
                     err_detail = extract_error(body)
-                    delay = self.pool.report_model_unavailable(key, err_detail)
-                    self._maybe_flash_lite_exchange(key, err_detail)
+                    delay = self.pool.report_model_unavailable(key, err_detail, model=model)
                     excluded.add(key.key)
                     self._log(f"[模型] {key.masked}({key.account}) 套餐不含该模型，冷却 {delay:.0f}s 换下一把: {err_detail}")
                     if all(k.key in excluded for k in self.pool.keys):
                         raise ApiError(response.status, body)
                     # 池子已整体不可用（都耗尽/冷却）→ 立即失败，别把剩下的 Key 一把把白打一遍
-                    if not self.pool.any_usable():
-                        wait = self.pool.soonest_wait()
+                    if not self.pool.any_usable(model):
+                        wait = self.pool.soonest_wait(model)
                         last_exc = NoAvailableKey(
                             f"所有 Key 的套餐额度都不可用（最快 {wait:.0f}s 后复探）",
                             retry_after=wait or None,
@@ -1365,12 +1139,7 @@ class StRotator:
                     retryable = True
                 elif action == "retry":
                     if response.status == 429:
-                        delay = self.pool.report_rate_limit(key, retry_after)
-                        self.limiter.on_rate_limited()
-                        self._log(
-                            f"[限流] {key.masked}({key.account}) 429，冷却 {delay:.1f}s "
-                            f"(第 {key.consecutive_failures} 次)"
-                        )
+                        self._record_rate_limit(key, response, body, retry_after, model)
                     else:
                         delay = self.pool.report_server_error(key, f"HTTP {response.status}")
                         self._log(f"[异常] {key.masked}({key.account}) {response.status}，冷却 {delay:.1f}s")
@@ -1417,6 +1186,7 @@ class StRotator:
             budget = req_timeout
         upper_method = method.upper()
         use_stream = allow_stream and upper_method != "HEAD"
+        model = self._model_for_raw(json_body, raw_body)
 
         for attempt in range(1, max_attempts + 1):
             remaining = self._remaining(started_at, budget)
@@ -1438,6 +1208,7 @@ class StRotator:
                     exclude=excluded,
                     timeout=self._acquire_timeout(remaining),
                     fail_fast=self.config.acquire_fail_fast,
+                    model=model,
                 )
             except AllKeysInvalid:
                 self.limiter.refund()
@@ -1475,12 +1246,12 @@ class StRotator:
                     content_type = response.headers.get("content-type", "")
                     if upper_method == "HEAD" or response.status == 204:
                         response.close()
-                        self.pool.report_success(key, latency=self._clock() - started)
+                        self.pool.report_success(key, latency=self._clock() - started, model=model)
                         self.limiter.on_success()
                         return Response(response.status, response.headers, b"")
 
                     if allow_stream and "text/event-stream" in content_type.lower():
-                        self.pool.report_success(key, latency=self._clock() - started)
+                        self.pool.report_success(key, latency=self._clock() - started, model=model)
                         self.limiter.on_success()
                         handed_off = True
                         return PassthroughStream(response, on_close=lambda k=key: self.pool.release(k))
@@ -1489,7 +1260,7 @@ class StRotator:
                         payload = response.read_all()
                     except (http.client.HTTPException, OSError) as exc:
                         raise NetworkError(f"{type(exc).__name__}: {exc}") from exc
-                    self.pool.report_success(key, latency=self._clock() - started)
+                    self.pool.report_success(key, latency=self._clock() - started, model=model)
                     self.limiter.on_success()
                     return Response(response.status, response.headers, payload)
 
@@ -1501,14 +1272,13 @@ class StRotator:
                     retryable = True
                 elif action == "model":
                     err_detail = extract_error(body)
-                    delay = self.pool.report_model_unavailable(key, err_detail)
-                    self._maybe_flash_lite_exchange(key, err_detail)
+                    delay = self.pool.report_model_unavailable(key, err_detail, model=model)
                     excluded.add(key.key)
                     self._log(f"[模型] {key.masked}({key.account}) 套餐不含该模型，冷却 {delay:.0f}s 换下一把: {err_detail}")
                     if all(k.key in excluded for k in self.pool.keys):
                         raise ApiError(response.status, body)
-                    if not self.pool.any_usable():
-                        wait = self.pool.soonest_wait()
+                    if not self.pool.any_usable(model):
+                        wait = self.pool.soonest_wait(model)
                         last_exc = NoAvailableKey(
                             f"所有 Key 的套餐额度都不可用（最快 {wait:.0f}s 后复探）",
                             retry_after=wait or None,
@@ -1517,12 +1287,7 @@ class StRotator:
                     retryable = True
                 elif action == "retry":
                     if response.status == 429:
-                        delay = self.pool.report_rate_limit(key, retry_after)
-                        self.limiter.on_rate_limited()
-                        self._log(
-                            f"[限流] {key.masked}({key.account}) 429，冷却 {delay:.1f}s "
-                            f"(第 {key.consecutive_failures} 次)"
-                        )
+                        self._record_rate_limit(key, response, body, retry_after, model)
                     else:
                         delay = self.pool.report_server_error(key, f"HTTP {response.status}")
                         self._log(f"[异常] {key.masked}({key.account}) {response.status}，冷却 {delay:.1f}s")
@@ -1562,7 +1327,11 @@ class StRotator:
         last_body = ""
         last_exc: Exception | None = None
         started_at = self._clock()
+        req_timeout = self.effective_timeout(path)
         budget = self.config.max_total_wait or None
+        if budget is not None and req_timeout > budget:
+            budget = req_timeout
+        model = self._model_for_payload(payload)
 
         for attempt in range(1, max_attempts + 1):
             remaining = self._remaining(started_at, budget)
@@ -1584,6 +1353,7 @@ class StRotator:
                     exclude=excluded,
                     timeout=self._acquire_timeout(remaining),
                     fail_fast=self.config.acquire_fail_fast,
+                    model=model,
                 )
             except AllKeysInvalid:
                 self.limiter.refund()
@@ -1600,7 +1370,7 @@ class StRotator:
                 req_headers = dict(headers) if headers else {}
                 req_headers.update(self._auth(key, scheme=auth_scheme))
                 response = self._client.request(
-                    "POST", path, json_body=payload, headers=req_headers, stream=True
+                    "POST", path, json_body=payload, headers=req_headers, stream=True, timeout=req_timeout
                 )
                 body = safe_text(response) if response.status >= 400 else ""
                 action, retry_after = classify(response, body)
@@ -1626,7 +1396,7 @@ class StRotator:
                         self.pool.report_server_error(key, str(exc))
                         retryable = True
                     else:
-                        self.pool.report_success(key, latency=self._clock() - started)
+                        self.pool.report_success(key, latency=self._clock() - started, model=model)
                         self.limiter.on_success()
                         return
                 elif action == "invalid":
@@ -1636,18 +1406,17 @@ class StRotator:
                     retryable = True
                 elif action == "model":
                     # 同非流式：模型不在套餐 ≠ Key 失效，换下一把试试；
-                    # 同时给该账号中短冷却，并按需触发一换一烧点。
+                    # 冷却只作用于“账号 + 当前模型”。
                     # 所有 Key 都报模型不可用时直接透传上游错误。
                     last_status, last_body = response.status, body
                     err_detail = extract_error(body)
-                    delay = self.pool.report_model_unavailable(key, err_detail)
-                    self._maybe_flash_lite_exchange(key, err_detail)
+                    delay = self.pool.report_model_unavailable(key, err_detail, model=model)
                     excluded.add(key.key)
                     self._log(f"[模型] {key.masked}({key.account}) 套餐不含该模型，冷却 {delay:.0f}s 换下一把: {err_detail}")
                     if all(k.key in excluded for k in self.pool.keys):
                         raise ApiError(response.status, body)
-                    if not self.pool.any_usable():
-                        wait = self.pool.soonest_wait()
+                    if not self.pool.any_usable(model):
+                        wait = self.pool.soonest_wait(model)
                         last_exc = NoAvailableKey(
                             f"所有 Key 的套餐额度都不可用（最快 {wait:.0f}s 后复探）",
                             retry_after=wait or None,
@@ -1657,9 +1426,7 @@ class StRotator:
                 elif action == "retry":
                     last_status, last_body = response.status, body
                     if response.status == 429:
-                        delay = self.pool.report_rate_limit(key, retry_after)
-                        self.limiter.on_rate_limited()
-                        self._log(f"[限流] {key.masked}({key.account}) 429，冷却 {delay:.1f}s")
+                        self._record_rate_limit(key, response, body, retry_after, model)
                     else:
                         delay = self.pool.report_server_error(key, f"HTTP {response.status}")
                         self._log(f"[异常] {key.masked}({key.account}) {response.status}，冷却 {delay:.1f}s")

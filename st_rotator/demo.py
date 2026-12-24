@@ -1,10 +1,9 @@
 """内置模拟上游：不需要真实 Key 就能验证轮换 / 冷却 / 失效识别是否生效。
 
-模拟了三种真实世界里会遇到的坑：
-1. 某把 Key 被持续限流（429 + Retry-After）
-2. 某把 Key 是坏凭据（401）
-3. **最阴的**：某把 Key 鉴权失败但网关返回 429 —— 如果只按状态码判断，就会在这把
-   坏 Key 上无限轮换。本工具靠响应体关键词把它识别为"失效"。
+模拟 2026-12-24 复测到的真实限流形态：
+1. 某把 Key 的模型 TPM 持续耗尽（429 resource pool instance tpm exhausted）
+2. 某把 Key 短暂撞到账号级 RPS（429 rps exhausted，随后恢复）
+3. 某把 Key 是坏凭据（401）
 """
 
 from __future__ import annotations
@@ -29,7 +28,7 @@ class FakeUpstream:
 
     invalid_keys: set[str] = field(default_factory=set)        # 返回 401
     always_limited: set[str] = field(default_factory=set)      # 持续 429
-    auth_as_429: set[str] = field(default_factory=set)         # 429 但其实是鉴权失败
+    rps_limited: set[str] = field(default_factory=set)         # 前两次 429 rps，之后恢复
     flaky_rate: float = 0.12                                   # 随机 429 概率
     latency: tuple[float, float] = (0.01, 0.04)
     hits: dict[str, int] = field(default_factory=dict)
@@ -48,19 +47,21 @@ class FakeUpstream:
 
         if key in self.invalid_keys:
             return Response(401, {}, b'{"error":{"message":"invalid api key"}}')
-        if key in self.auth_as_429:
-            self.rate_limited_total += 1
-            return Response(
-                429,
-                {"retry-after": "5"},
-                json.dumps({"error": {"message": "authentication failed: api key is invalid", "code": 429}}).encode(),
-            )
         if key in self.always_limited:
             self.rate_limited_total += 1
             return Response(
                 429,
-                {"retry-after": "2"},
-                json.dumps({"error": {"message": "Requests rate limit exceeded, retry_after: 2"}}).encode(),
+                {},
+                json.dumps({"error": {"message": "resource pool instance tpm exhausted",
+                                      "type": "quota_exceeded_error", "code": "8"}}).encode(),
+            )
+        if key in self.rps_limited and self.hits[key] <= 2:
+            self.rate_limited_total += 1
+            return Response(
+                429,
+                {},
+                json.dumps({"error": {"message": "rps exhausted",
+                                      "type": "quota_exceeded_error", "code": "8"}}).encode(),
             )
         if random.random() < self.flaky_rate:
             self.rate_limited_total += 1
@@ -107,7 +108,11 @@ def demo_config() -> Config:
         retry_backoff=0.1,
         max_retry_backoff=0.5,
         acquire_timeout=15.0,
-        cooldown=CooldownConfig(base=0.4, factor=1.6, max=3.0, jitter=0.2, invalid_ttl=60.0, server_error=0.2),
+        cooldown=CooldownConfig(
+            base=0.4, factor=1.6, max=3.0, rps_pause=0.05,
+            tpm_base=0.1, tpm_factor=1.6, tpm_max=0.5,
+            jitter=0.2, invalid_ttl=60.0, server_error=0.2,
+        ),
         # 演示自适应限速：从 20 QPS 起步，撞 429 就降，干净久了再慢慢升
         rate_control=RateControlConfig(
             mode="adaptive",
@@ -122,10 +127,10 @@ def demo_config() -> Config:
 
 
 def demo_upstream() -> FakeUpstream:
-    """让 A2 持续被限流、B2 是"429 伪装"的坏 Key、C1 是 401 坏 Key。"""
+    """让 A2 持续 TPM 限流、B2 短暂 RPS 限流、C1 是 401 坏 Key。"""
     return FakeUpstream(
         always_limited={"sk-demo-A2"},
-        auth_as_429={"sk-demo-B2"},
+        rps_limited={"sk-demo-B2"},
         invalid_keys={"sk-demo-C1"},
     )
 

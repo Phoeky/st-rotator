@@ -7,8 +7,9 @@
    正被占用（有一或多个请求未返回），仍是健康可用的，只是暂时轮不到。
 2. ``acquire()`` 返回一把被"占用"的 Key，必须在 ``finally`` 里 ``release()``；
    所有等待都挂在 ``Condition`` 上，Key 一恢复可用立刻唤醒，不做无谓轮询。
-3. 429 走指数退避 + 抖动冷却；401/403 直接标记失效并从轮换集合中排除，避免在
-   坏 Key 上反复空转；5xx / 网络超时只做短冷却（不是 Key 的错，也不累计退避）。
+3. 429 分型处理：rps exhausted 只做账号级瞬时停（不连坐其它模型）；TPM /
+   资源池耗尽只冷却“账号 + 当前模型”，同账号其它模型仍可路由；401/403
+   才标记失效。5xx / 网络超时仍只做短冷却。
 4. 全程持锁时间极短，多线程下安全。异步场景可用 ``asyncio.to_thread`` 包裹。
 """
 
@@ -166,9 +167,11 @@ class AccountState:
     """账号的运行时状态，聚合该账号下所有 Key 的配额与冷却联动。"""
 
     __slots__ = (
-        "name", "rpm_limit", "max_concurrency", "weight",
+        "name", "rpm_limit", "rps_limit", "max_concurrency", "weight",
         "inflight", "cooldown_until", "consecutive_failures",
-        "last_error", "_window",
+        "last_error", "_window", "_rps_window", "rps_until",
+        "_model_cooldowns", "_model_failures", "_model_last_failure",
+        "last_failure_at",
     )
 
     def __init__(
@@ -176,11 +179,13 @@ class AccountState:
         name: str,
         *,
         rpm_limit: int | None = None,
+        rps_limit: int | None = None,
         max_concurrency: int = 16,
         weight: float = 1.0,
     ) -> None:
         self.name = name
         self.rpm_limit = rpm_limit
+        self.rps_limit = rps_limit
         self.max_concurrency = max_concurrency
         self.weight = weight
         self.inflight = 0
@@ -188,6 +193,13 @@ class AccountState:
         self.consecutive_failures = 0
         self.last_error = ""
         self._window: deque[float] = deque()
+        self._rps_window: deque[float] = deque()
+        self.rps_until = 0.0
+        # 429 的冷却按模型隔离：一个模型 TPM 耗尽不应把同账号其它模型一起封死。
+        self._model_cooldowns: dict[str, float] = {}
+        self._model_failures: dict[str, int] = {}
+        self._model_last_failure: dict[str, float] = {}
+        self.last_failure_at = 0.0
 
     def _prune(self, now: float) -> None:
         cutoff = now - 60.0
@@ -203,8 +215,38 @@ class AccountState:
             return 0.0
         return self._window[len(self._window) - self.rpm_limit] + 60.0
 
+    def _prune_rps(self, now: float) -> None:
+        cutoff = now - 1.0
+        window = self._rps_window
+        while window and window[0] <= cutoff:
+            window.popleft()
+
+    def rps_blocked_until(self, now: float) -> float:
+        """账号级 RPS 窗口何时腾出额度（0 表示现在就能发）。"""
+        if not self.rps_limit:
+            return 0.0
+        self._prune_rps(now)
+        if len(self._rps_window) < self.rps_limit:
+            return 0.0
+        return self._rps_window[len(self._rps_window) - self.rps_limit] + 1.0
+
+    def model_cooldown_until(self, model: str, now: float) -> float:
+        return self._model_cooldowns.get(model, 0.0)
+
+    def model_failures(self, model: str) -> int:
+        return self._model_failures.get(model, 0)
+
+    def prune_model_state(self, now: float, forget_after: float) -> None:
+        for model, until in list(self._model_cooldowns.items()):
+            if until <= now:
+                self._model_cooldowns.pop(model, None)
+        for model, seen in list(self._model_last_failure.items()):
+            if now - seen > forget_after:
+                self._model_last_failure.pop(model, None)
+                self._model_failures.pop(model, None)
+
     def available_at(self, now: float) -> float:
-        return max(self.cooldown_until, self.rpm_blocked_until(now))
+        return max(self.cooldown_until, self.rps_until, self.rpm_blocked_until(now), self.rps_blocked_until(now))
 
     def is_usable(self, now: float) -> bool:
         if self.inflight >= self.max_concurrency:
@@ -216,10 +258,11 @@ class ApiKey:
     """一把 Key 的运行时状态。"""
 
     __slots__ = (
-        "key", "account", "rpm_limit", "max_concurrency", "weight", "tags",
+        "key", "account", "rpm_limit", "rps_limit", "max_concurrency", "weight", "tags",
         "status", "cooldown_until", "pending_cooldown", "consecutive_failures",
         "inflight", "last_used", "last_error", "stats", "_window", "account_state",
-        "inflight_users", "last_user",
+        "inflight_users", "last_user", "rps_until", "_model_cooldowns",
+        "_model_failures", "_model_last_failure", "last_failure_at",
     )
 
     def __init__(
@@ -228,6 +271,7 @@ class ApiKey:
         account: str,
         *,
         rpm_limit: int | None = None,
+        rps_limit: int | None = None,
         max_concurrency: int = 16,
         weight: float = 1.0,
         tags: Sequence[str] = (),
@@ -236,6 +280,7 @@ class ApiKey:
         self.key = key
         self.account = account
         self.rpm_limit = rpm_limit
+        self.rps_limit = rps_limit
         self.max_concurrency = max_concurrency
         self.weight = weight
         self.tags = list(tags)
@@ -248,6 +293,11 @@ class ApiKey:
         self.last_error = ""
         self.stats = KeyStats()
         self._window: deque[float] = deque()  # 最近 60s 内的发起时间
+        self.rps_until = 0.0
+        self._model_cooldowns: dict[str, float] = {}
+        self._model_failures: dict[str, int] = {}
+        self._model_last_failure: dict[str, float] = {}
+        self.last_failure_at = 0.0
         self.account_state = account_state
         # 在途请求各自的调用方名称（与 inflight 一一对应，空串代表未标注/管理端）
         self.inflight_users: list[str] = []
@@ -282,14 +332,45 @@ class ApiKey:
         # 需要最早的那批请求滑出窗口，才能回到 limit-1
         return self._window[len(self._window) - self.rpm_limit] + 60.0
 
-    def available_at(self, now: float) -> float:
+    def rps_blocked_until(self, now: float) -> float:
+        if self.account_state is not None:
+            return self.account_state.rps_blocked_until(now)
+        return 0.0
+
+    def model_cooldown_until(self, model: str, now: float) -> float:
+        if self.account_state is not None:
+            return self.account_state.model_cooldown_until(model, now)
+        return self._model_cooldowns.get(model, 0.0)
+
+    def model_failures(self, model: str) -> int:
+        if self.account_state is not None:
+            return self.account_state.model_failures(model)
+        return self._model_failures.get(model, 0)
+
+    def any_model_cooldown_until(self, now: float) -> float:
+        """最早到期的模型级冷却；用于不指定模型时估算 Retry-After。"""
+        active = [until for until in self._model_cooldowns.values() if until > now]
+        if self.account_state is not None:
+            active.extend(
+                until for until in self.account_state._model_cooldowns.values() if until > now
+            )
+        return min(active) if active else 0.0
+
+    def available_at(self, now: float, model: str | None = None) -> float:
         """最早可能恢复可用的时刻。"""
-        at = max(self.cooldown_until, self.rpm_blocked_until(now))
+        at = max(self.cooldown_until, self.rps_until, self.rpm_blocked_until(now), self.rps_blocked_until(now))
         if self.account_state is not None:
             at = max(at, self.account_state.available_at(now))
+        if model is not None:
+            at = max(at, self.model_cooldown_until(model, now))
         return at
 
-    def is_usable(self, now: float, exclude: frozenset[str] = frozenset()) -> bool:
+    def is_usable(
+        self,
+        now: float,
+        exclude: frozenset[str] = frozenset(),
+        model: str | None = None,
+    ) -> bool:
         if self.key in exclude:
             return False
         if self.status is KeyStatus.INVALID:
@@ -301,7 +382,30 @@ class ApiKey:
             return False
         if self.account_state is not None and not self.account_state.is_usable(now):
             return False
-        return self.available_at(now) <= now
+        return self.available_at(now, model) <= now
+
+    def active_model_cooldowns(self, now: float) -> dict[str, float]:
+        remaining: dict[str, float] = {}
+        if self.account_state is not None:
+            for model, until in self.account_state._model_cooldowns.items():
+                if until > now:
+                    remaining[model] = round(until - now, 1)
+        else:
+            for model, until in self._model_cooldowns.items():
+                if until > now:
+                    remaining[model] = round(until - now, 1)
+        return remaining
+
+    def display_status(self, now: float) -> str:
+        """控制台展示状态：模型级/RPS 限流只影响部分请求，但也要明确显示冷却中。"""
+        if self.status in (KeyStatus.INVALID, KeyStatus.COOLDOWN):
+            return self.status.value
+        rps_until = self.rps_until
+        if self.account_state is not None:
+            rps_until = max(rps_until, self.account_state.rps_until)
+        if rps_until > now or self.active_model_cooldowns(now):
+            return KeyStatus.COOLDOWN.value
+        return self.status.value
 
     def to_dict(self, now: float) -> dict[str, object]:
         self._prune(now)
@@ -313,18 +417,29 @@ class ApiKey:
             cooldown = max(cooldown, self.account_state.cooldown_until - now)
             window_len = len(self.account_state._window)
             rpm_limit = self.account_state.rpm_limit or self.rpm_limit
+            self.account_state._prune_rps(now)
+            rps_len = len(self.account_state._rps_window)
+            rps_limit = self.account_state.rps_limit or self.rps_limit
+            rps_until = max(self.rps_until, self.account_state.rps_until)
         else:
             window_len = len(self._window)
             rpm_limit = self.rpm_limit
+            rps_len = 0
+            rps_limit = self.rps_limit
+            rps_until = self.rps_until
+        model_cooldowns = self.active_model_cooldowns(now)
+        cooldown = max(cooldown, rps_until - now, max(model_cooldowns.values(), default=0.0))
         return {
             "id": self.key_id,
             "account": self.account,
             "key": self.masked,
-            "status": self.status.value,
+            "status": self.display_status(now),
             "cooldown_remaining": round(max(0.0, cooldown), 1),
             "inflight": self.inflight,
-            "consecutive_failures": self.consecutive_failures,
+            "consecutive_failures": max(self.consecutive_failures, max(self._model_failures.values(), default=0)),
             "rpm_window": f"{window_len}/{rpm_limit or '-'}",
+            "rps_window": f"{rps_len}/{rps_limit or '-'}",
+            "model_cooldowns": model_cooldowns,
             "last_error": self.last_error,
             "stats": self.stats.to_dict(),
             # 在途/冷却归属：前端据此在状态后追加 "(用户名)"
@@ -341,7 +456,7 @@ class KeyPool:
         accounts: Sequence[AccountConfig],
         cooldown: CooldownConfig | None = None,
         *,
-        strategy: str = "round_robin",
+        strategy: str = "adaptive",
         clock: Callable[[], float] = time.monotonic,
         rng: random.Random | None = None,
     ) -> None:
@@ -357,6 +472,7 @@ class KeyPool:
                 acct_state = AccountState(
                     account.name,
                     rpm_limit=account.rpm_limit,
+                    rps_limit=account.rps_limit,
                     max_concurrency=account.max_concurrency,
                     weight=account.weight,
                 )
@@ -367,6 +483,7 @@ class KeyPool:
                         raw,
                         account.name,
                         rpm_limit=account.rpm_limit,
+                        rps_limit=account.rps_limit,
                         max_concurrency=account.max_concurrency,
                         weight=account.weight,
                         tags=account.tags,
@@ -415,6 +532,7 @@ class KeyPool:
         account: str = "default",
         *,
         rpm_limit: int | None = None,
+        rps_limit: int | None = None,
         max_concurrency: int = 16,
         weight: float = 1.0,
         tags: Sequence[str] = (),
@@ -436,6 +554,7 @@ class KeyPool:
                 acct_state = AccountState(
                     acct_name,
                     rpm_limit=rpm_limit,
+                    rps_limit=rps_limit,
                     max_concurrency=max_concurrency,
                     weight=weight,
                 )
@@ -444,6 +563,7 @@ class KeyPool:
                 key,
                 acct_name,
                 rpm_limit=rpm_limit,
+                rps_limit=rps_limit,
                 max_concurrency=max_concurrency,
                 weight=weight,
                 tags=tags,
@@ -481,8 +601,9 @@ class KeyPool:
         exclude: Iterable[str] = (),
         timeout: float | None = None,
         fail_fast: float = 0.0,
+        model: str = "",
     ) -> ApiKey:
-        """取一把可用 Key（已计入 inflight 与 RPM 窗口）。
+        """取一把对当前模型可用、未超出 RPS 预算的 Key（已计入 inflight 与窗口）。
 
         Args:
             exclude: 本轮不要使用的 Key 明文集合（例如刚被判失效的）。
@@ -490,6 +611,7 @@ class KeyPool:
             fail_fast: 若"最快可用时刻"仍在此秒数之外，立即失败而不是干等。
                 额度耗尽场景下所有 Key 冷却 5~10 分钟，干等 120s 只会把用户的
                 首字延迟拖到分钟级；快速返回 429 + Retry-After 让上层立刻改道。
+            model: 目标模型。429 的 TPM/资源池冷却按模型隔离；空串代表未指定模型。
 
         Raises:
             AllKeysInvalid: 池内所有 Key 均已失效，等待没有意义。
@@ -512,15 +634,15 @@ class KeyPool:
                         f"全部 {len(self._keys)} 把 Key 均已被判定失效（401/403），请更换凭据"
                     )
 
-                candidates = [k for k in self._keys if k.is_usable(now, excluded)]
+                candidates = [k for k in self._keys if k.is_usable(now, excluded, model)]
                 if candidates:
-                    return self._reserve(self._pick(candidates), now)
+                    return self._reserve(self._pick(candidates, now, model), now)
 
-                wait = self._next_wait(now, excluded)
+                wait = self._next_wait(now, excluded, model)
                 if fail_fast > 0 and wait > fail_fast:
                     raise NoAvailableKey(
                         f"最快 {wait:.0f}s 后才有 Key 可用（超过快速失败阈值 {fail_fast:g}s）："
-                        f"{self._describe(now, excluded)}",
+                        f"{self._describe(now, excluded, model)}",
                         retry_after=wait,
                     )
                 sleep_for = wait if wait > 0 else 0.05
@@ -528,7 +650,7 @@ class KeyPool:
                     remain = deadline - now
                     if remain <= 0:
                         raise NoAvailableKey(
-                            f"等待可用 Key 超时（{timeout:g}s）：{self._describe(now, excluded)}",
+                            f"等待可用 Key 超时（{timeout:g}s）：{self._describe(now, excluded, model)}",
                             retry_after=wait,
                         )
                     sleep_for = min(sleep_for, remain)
@@ -540,9 +662,10 @@ class KeyPool:
         *,
         exclude: Iterable[str] = (),
         timeout: float | None = None,
+        model: str = "",
     ) -> Iterator[ApiKey]:
         """``acquire`` + 自动 ``release`` 的上下文管理器。"""
-        key = self.acquire(exclude=exclude, timeout=timeout)
+        key = self.acquire(exclude=exclude, timeout=timeout, model=model)
         try:
             yield key
         finally:
@@ -589,12 +712,31 @@ class KeyPool:
         if key.account_state is not None:
             key.account_state.inflight += 1
             key.account_state._window.append(now)
+            key.account_state._rps_window.append(now)
         return key
 
     # ------------------------------------------------------------ 选择策略
 
-    def _pick(self, candidates: list[ApiKey]) -> ApiKey:
+    def _round_robin_pick(self, candidates: list[ApiKey]) -> ApiKey:
+        size = len(self._keys)
+        for offset in range(size):
+            key = self._keys[(self._cursor + offset) % size]
+            if any(key is c for c in candidates):
+                self._cursor = (self._cursor + offset + 1) % size
+                return key
+        return candidates[0]
+
+    def _pick(self, candidates: list[ApiKey], now: float, model: str) -> ApiKey:
         strategy = self.strategy
+        if strategy == "adaptive":
+            # 第一优先：当前模型没有连续 429 的账号；第二优先：在途最少的账号。
+            # 两者相同才轮转，既避开刚撞墙的路径，又把并发摊到不同账号。
+            def score(key: ApiKey) -> tuple[int, int]:
+                return (key.model_failures(model), key.inflight)
+
+            best = min(score(key) for key in candidates)
+            tier = [key for key in candidates if score(key) == best]
+            return self._round_robin_pick(tier)
         if strategy == "least_inflight":
             return min(candidates, key=lambda k: (k.inflight, k.last_used))
         if strategy == "least_recent":
@@ -609,44 +751,53 @@ class KeyPool:
                     return key
             return candidates[-1]
         # round_robin：按池内顺序轮转，配额均摊最均匀
-        size = len(self._keys)
-        for offset in range(size):
-            key = self._keys[(self._cursor + offset) % size]
-            if any(key is c for c in candidates):
-                self._cursor = (self._cursor + offset + 1) % size
-                return key
-        return candidates[0]
+        return self._round_robin_pick(candidates)
 
-    def _next_wait(self, now: float, excluded: frozenset[str]) -> float:
+    def _next_wait(
+        self,
+        now: float,
+        excluded: frozenset[str],
+        model: str | None = "",
+    ) -> float:
         """还需要等多久才可能有 Key 可用（0 表示只是并发打满，等 release 通知）。"""
         soonest: float | None = None
         for key in self._keys:
             if key.key in excluded or key.status is KeyStatus.INVALID:
                 continue
-            moment = key.available_at(now)
+            if model is None:
+                global_at = key.available_at(now, None)
+                model_at = key.any_model_cooldown_until(now)
+                moment = max(global_at, model_at) if model_at > now else global_at
+            else:
+                moment = key.available_at(now, model)
             if moment <= now:
                 return 0.0
             soonest = moment if soonest is None else min(soonest, moment)
         return 0.0 if soonest is None else max(soonest - now, 0.0)
 
-    def any_usable(self) -> bool:
+    def any_usable(self, model: str = "") -> bool:
         """当前是否有任何 Key 立即可用（不等待）。额度耗尽的快速失败靠它判断。"""
         with self._cond:
             now = self._clock()
             self._refresh(now)
-            return any(k.is_usable(now) for k in self._keys)
+            return any(k.is_usable(now, model=model) for k in self._keys)
 
-    def soonest_wait(self) -> float:
+    def soonest_wait(self, model: str | None = None) -> float:
         """最快还要等多久才有 Key 可用（秒）。"""
         with self._cond:
             now = self._clock()
             self._refresh(now)
-            return self._next_wait(now, frozenset())
+            return self._next_wait(now, frozenset(), model)
 
-    def _describe(self, now: float, excluded: frozenset[str] = frozenset()) -> str:
+    def _describe(
+        self,
+        now: float,
+        excluded: frozenset[str] = frozenset(),
+        model: str = "",
+    ) -> str:
         parts = []
         for key in self._keys:
-            remain = key.available_at(now) - now
+            remain = key.available_at(now, model) - now
             if key.key in excluded:
                 parts.append(f"{key.masked}({key.account})=本轮跳过")
             elif key.status is KeyStatus.INVALID:
@@ -661,18 +812,33 @@ class KeyPool:
 
     def _refresh(self, now: float) -> None:
         """把冷却到期的 Key 和账号复活（调用方需持锁）。"""
+        forget_after = max(60.0, self.cooldown.max, self.cooldown.tpm_max)
         for acct in self._accounts.values():
+            if acct.rps_until and acct.rps_until <= now:
+                acct.rps_until = 0.0
             if acct.cooldown_until and acct.cooldown_until <= now:
                 acct.cooldown_until = 0.0
-                acct.consecutive_failures = 0
                 acct.last_error = ""
+                if now - acct.last_failure_at > forget_after:
+                    acct.consecutive_failures = 0
+            acct.prune_model_state(now, forget_after)
         for key in self._keys:
+            if key.rps_until and key.rps_until <= now:
+                key.rps_until = 0.0
             if key.cooldown_until and key.cooldown_until <= now:
                 key.cooldown_until = 0.0
                 key.pending_cooldown = 0.0
                 key.status = KeyStatus.HEALTHY
-                key.consecutive_failures = 0
                 key.last_error = ""
+                if now - key.last_failure_at > forget_after:
+                    key.consecutive_failures = 0
+            for model, until in list(key._model_cooldowns.items()):
+                if until <= now:
+                    key._model_cooldowns.pop(model, None)
+            for model, seen in list(key._model_last_failure.items()):
+                if now - seen > forget_after:
+                    key._model_last_failure.pop(model, None)
+                    key._model_failures.pop(model, None)
 
     # ------------------------------------------------------------ 结果上报
 
@@ -695,7 +861,13 @@ class KeyPool:
         if who:
             key.last_user = who
 
-    def report_success(self, key: ApiKey, latency: float | None = None) -> None:
+    def report_success(
+        self,
+        key: ApiKey,
+        latency: float | None = None,
+        *,
+        model: str | None = None,
+    ) -> None:
         with self._cond:
             key.stats.successes += 1
             if latency is not None:
@@ -704,35 +876,111 @@ class KeyPool:
             key.cooldown_until = 0.0
             key.status = KeyStatus.HEALTHY
             key.last_error = ""
+            if model is None:
+                key._model_cooldowns.clear()
+                key._model_failures.clear()
+                key._model_last_failure.clear()
+            else:
+                key._model_cooldowns.pop(model, None)
+                key._model_failures.pop(model, None)
+                key._model_last_failure.pop(model, None)
             if key.account_state is not None:
                 key.account_state.consecutive_failures = 0
                 key.account_state.cooldown_until = 0.0
                 key.account_state.last_error = ""
+                if model is None:
+                    key.account_state._model_cooldowns.clear()
+                    key.account_state._model_failures.clear()
+                    key.account_state._model_last_failure.clear()
+                else:
+                    key.account_state._model_cooldowns.pop(model, None)
+                    key.account_state._model_failures.pop(model, None)
+                    key.account_state._model_last_failure.pop(model, None)
+                # 账号级配额已恢复：同账号兄弟 Key 的该模型状态一并清掉
+                for sibling in self._keys:
+                    if sibling.account_state is key.account_state and sibling is not key:
+                        if model is None:
+                            sibling._model_cooldowns.clear()
+                            sibling._model_failures.clear()
+                            sibling._model_last_failure.clear()
+                        else:
+                            sibling._model_cooldowns.pop(model, None)
+                            sibling._model_failures.pop(model, None)
+                            sibling._model_last_failure.pop(model, None)
             self._cond.notify_all()
 
-    def report_rate_limit(self, key: ApiKey, retry_after: float | None = None) -> float:
-        """记录一次 429，返回实际冷却秒数。"""
+    def report_rate_limit(
+        self,
+        key: ApiKey,
+        retry_after: float | None = None,
+        *,
+        model: str = "",
+        kind: str = "unknown",
+    ) -> float:
+        """记录一次 429，返回实际暂停秒数。
+
+        2026-12-24 实测的三类 429：
+
+        * ``rps``：账号级每秒请求数耗尽。只是瞬时拥塞，暂停约 1s，不连坐模型。
+        * ``tpm`` / ``pool_tpm``：端点或资源池 TPM 软耗尽，可在数秒内恢复，
+          且同一账号的其它模型仍可用；只冷却当前模型，连续命中再退避。
+        * ``unknown``：无法识别时沿用 base/factor/max，但也只按模型隔离。
+        """
         with self._cond:
+            now = self._clock()
+            model = model or ""
             key.stats.rate_limited += 1
             key.stats.failures += 1
-            key.consecutive_failures += 1
-            delay = self.cooldown.for_attempt(key.consecutive_failures, self._rng)
+            acct = key.account_state
+            key.last_failure_at = now
+            if kind == "rps":
+                delay = max(0.0, float(self.cooldown.rps_pause))
+                if retry_after and retry_after > delay:
+                    delay = min(float(retry_after), max(delay * 5.0, 5.0))
+                key.rps_until = max(key.rps_until, now + delay)
+                key.last_error = "429 rps exhausted"
+                if acct is not None:
+                    acct.rps_until = max(acct.rps_until, now + delay)
+                    acct.last_error = key.last_error
+                    acct.last_failure_at = now
+                self._cond.notify_all()
+                return delay
+
+            if kind in ("tpm", "pool_tpm"):
+                base, factor, maximum = (
+                    self.cooldown.tpm_base,
+                    self.cooldown.tpm_factor,
+                    self.cooldown.tpm_max,
+                )
+            else:
+                base, factor, maximum = self.cooldown.base, self.cooldown.factor, self.cooldown.max
+
+            previous = acct.model_failures(model) if acct is not None else key._model_failures.get(model, 0)
+            last_seen = (
+                acct._model_last_failure.get(model, 0.0)
+                if acct is not None
+                else key._model_last_failure.get(model, 0.0)
+            )
+            forget_after = max(60.0, self.cooldown.max, self.cooldown.tpm_max)
+            attempts = 1 if now - last_seen > forget_after else previous + 1
+            delay = min(base * (factor ** (attempts - 1)), maximum)
+            if self.cooldown.jitter:
+                delay += self._rng.uniform(0.0, delay * self.cooldown.jitter)
             if retry_after and retry_after > delay:
-                delay = min(retry_after, self.cooldown.max * 4)  # 尊重服务端建议，但别被拖死
-            key.last_error = f"429 rate limited (#{key.consecutive_failures})"
-            self._mark_cooldown(key, delay)
+                delay = min(float(retry_after), maximum * 2.0)
 
-            # 同步冷却同一账号下的所有 Key，防止连环送死！
-            if key.account_state is not None:
-                key.account_state.consecutive_failures += 1
-                key.account_state.cooldown_until = max(key.account_state.cooldown_until, self._clock() + delay)
-                key.account_state.last_error = key.last_error
-                user = current_user()
-                for sibling in self._keys:
-                    if sibling.account_state is key.account_state and sibling.status is not KeyStatus.INVALID:
-                        sibling.last_error = key.last_error
-                        self._mark_cooldown(sibling, delay, user)
-
+            until = now + delay
+            key._model_cooldowns[model] = max(key._model_cooldowns.get(model, 0.0), until)
+            key._model_failures[model] = attempts
+            key._model_last_failure[model] = now
+            key.consecutive_failures = max(key.consecutive_failures, attempts)
+            key.last_error = f"429 {kind} [{model or 'default'}] (#{attempts})"
+            if acct is not None:
+                acct._model_cooldowns[model] = max(acct._model_cooldowns.get(model, 0.0), until)
+                acct._model_failures[model] = attempts
+                acct._model_last_failure[model] = now
+                acct.consecutive_failures = max(acct.consecutive_failures, attempts)
+                acct.last_error = key.last_error
             self._cond.notify_all()
             return delay
 
@@ -764,30 +1012,28 @@ class KeyPool:
             key.stats.failures += 1
             key.last_error = detail or "client error"
 
-    def report_model_unavailable(self, key: ApiKey, detail: str = "") -> float:
+    def report_model_unavailable(self, key: ApiKey, detail: str = "", *, model: str = "") -> float:
         """记录一次"模型不在套餐 / 套餐额度耗尽"，返回冷却秒数。
 
-        不是凭据失效，不能标 INVALID；但额度是账号级的、立刻重试必然再失败，
-        所以给整账号一个中短冷却（cooldown.model_unavailable，默认 300s），
-        到期自动复探——额度补充（数小时）后最多再白打一次即可发现恢复。
-        冷却为 0 时退化为只计数（旧行为）。
+        不是凭据失效，不能标 INVALID；但立刻重试同一模型必然再失败。冷却只
+        作用于“账号 + 当前模型”，同账号其它模型仍可正常调度。
         """
         with self._cond:
+            now = self._clock()
+            model = model or ""
             key.stats.client_errors += 1
             key.stats.failures += 1
             key.last_error = detail or "model unavailable in plan"
             delay = max(0.0, self.cooldown.model_unavailable)
             if delay <= 0:
                 return 0.0
-            self._mark_cooldown(key, delay)
+            until = now + delay
+            key._model_cooldowns[model] = max(key._model_cooldowns.get(model, 0.0), until)
             if key.account_state is not None:
-                key.account_state.cooldown_until = max(key.account_state.cooldown_until, self._clock() + delay)
+                key.account_state._model_cooldowns[model] = max(
+                    key.account_state._model_cooldowns.get(model, 0.0), until
+                )
                 key.account_state.last_error = key.last_error
-                user = current_user()
-                for sibling in self._keys:
-                    if sibling.account_state is key.account_state and sibling.status is not KeyStatus.INVALID:
-                        sibling.last_error = key.last_error
-                        self._mark_cooldown(sibling, delay, user)
             self._cond.notify_all()
             return delay
 
@@ -816,6 +1062,9 @@ class KeyPool:
                 key.status = KeyStatus.HEALTHY
                 key.cooldown_until = 0.0
                 key.consecutive_failures = 0
+                key._model_cooldowns.clear()
+                key._model_failures.clear()
+                key._model_last_failure.clear()
                 key.last_error = ""
                 revived += 1
             if revived:
@@ -835,12 +1084,14 @@ class KeyPool:
         with self._cond:
             self._refresh(now)
             total = len(self._keys)
-            # 在途 Key 仍是健康的：只是正被占用，健康度统计要算进去，
-            # 否则高并发时段 healthy 会短暂归零（托盘/CLI 会误报"无 Key 可用"）。
-            healthy = sum(1 for k in self._keys if k.status in (KeyStatus.HEALTHY, KeyStatus.INFLIGHT))
-            inflight = sum(1 for k in self._keys if k.status is KeyStatus.INFLIGHT)
-            cooling = sum(1 for k in self._keys if k.status is KeyStatus.COOLDOWN)
             invalid = sum(1 for k in self._keys if k.status is KeyStatus.INVALID)
+            cooling = sum(
+                1 for k in self._keys
+                if k.status is not KeyStatus.INVALID and k.display_status(now) == KeyStatus.COOLDOWN.value
+            )
+            # 在途 Key 仍是健康的：只是正被占用。模型级/RPS 冷却会计入 cooling。
+            healthy = total - invalid - cooling
+            inflight = sum(1 for k in self._keys if k.status is KeyStatus.INFLIGHT)
             # 正在尝试的用户数：所有在途请求的调用方并集（同一用户占多把只算一次）。
             # 只给数量、不给名字：summary 会原样出现在无需鉴权的 /healthz 上，
             # 具体用户名走 snapshot 里的 inflight_users（控制台接口需管理 Token）。

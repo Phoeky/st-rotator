@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
-from .client import PassthroughStream, StRotator, is_image_path, note_serve_begin, note_serve_end
+from .client import PassthroughStream, StRotator, is_image_path
 from .errors import AllKeysInvalid, ApiError, NoAvailableKey, RotationExhausted, RotatorError
 from .keypool import user_context
 from .model_policy import apply_chat_model_policy
@@ -178,7 +178,7 @@ def _passthrough_error(status: int, body: str) -> dict:
 #
 # 为什么需要它：商汤网关对 chat/completions 的 schema 校验比 OpenAI 官方严，
 # 有一批"完全合法、官方也接受"的写法会被它判成 400。实测（2026-10-30，
-# deepseek-v4-flash，逐例对真实上游验证）下列写法全部 400：
+# 逐例对真实上游验证）下列写法全部 400：
 #
 #     {"role": "assistant", "content": null}          ← 无 tool_calls 时 400
 #     {"role": "assistant"}                           ← 连字段都没有
@@ -893,12 +893,7 @@ class RotatorProxyHandler(BaseHTTPRequestHandler):
         if self._paused:
             self._send_json(503, error_payload("gateway paused from console", "service_unavailable", "503"))
             return
-        # 告诉烧点模块"有用户在等"，让它主动让路（小内存设备上这一步直接决定 TTFT）
-        note_serve_begin()
-        try:
-            self._handle_chat_inner(raw)
-        finally:
-            note_serve_end()
+        self._handle_chat_inner(raw)
 
     def _handle_chat_inner(self, raw: bytes) -> None:
         try:

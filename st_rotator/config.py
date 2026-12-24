@@ -16,8 +16,9 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from .errors import ConfigError
 
-# 支持的调度策略
-STRATEGIES = ("round_robin", "least_inflight", "least_recent", "weighted")
+# 支持的调度策略。adaptive 为当前默认：先避开最近限流的账号/模型，
+# 再按在途数分散流量；其余策略保留给需要固定行为的场景。
+STRATEGIES = ("adaptive", "round_robin", "least_inflight", "least_recent", "weighted")
 
 # 重试退避模式：指数（1s→2s→4s→8s）或固定（每次都等同样久）
 BACKOFF_MODES = ("exponential", "fixed")
@@ -116,11 +117,12 @@ class CooldownConfig:
     """冷却策略参数。
 
     Attributes:
-        base: 首次 429 的冷却秒数。默认 30s，配合 factor=2、max=90 得到
-             「30s → 60s → 90s」的实测序列（第 3 次起封顶在 90s）。
-             填小了会让已经撞墙的 Key 在几秒后被反复重试，全是白打的请求。
-        factor: 连续 429 时冷却的放大系数（默认 2，即每次翻倍）。
-        max: 单次冷却上限秒数（防止退避到不可用）。
+        base/factor/max: 无法识别具体类型的 429 的兜底冷却序列。
+        rps_pause: 账号级 RPS 耗尽后的短暂停（实测 2026-12-24：约 5 req/s，
+            0.25s 后即可恢复）。RPS 是瞬时拥塞，不累计退避，也不冷却其它模型。
+        tpm_base/tpm_factor/tpm_max: 可识别的 TPM / 资源池耗尽 429 的模型级
+            软冷却序列。实测这类错误可在数秒内恢复，且同账号其它模型仍可用；
+            因此只对当前模型短冷却，连续命中再逐级拉长。
         jitter: 抖动比例，取 [0, jitter] 的随机比例叠加，避免多进程同时苏醒。
         invalid_ttl: Key 被判失效后的复活探测间隔；<=0 表示永久失效。
         server_error: 5xx / 网络超时的短冷却秒数（不归咎于 Key，不累计退避）。
@@ -132,6 +134,10 @@ class CooldownConfig:
     base: float = 30.0
     factor: float = 2.0
     max: float = 90.0
+    rps_pause: float = 1.0
+    tpm_base: float = 5.0
+    tpm_factor: float = 2.0
+    tpm_max: float = 30.0
     jitter: float = 0.5
     invalid_ttl: float = 600.0
     server_error: float = 2.0
@@ -150,92 +156,22 @@ class CooldownConfig:
             raise ConfigError("cooldown.factor 必须 >= 1")
         if cfg.max < cfg.base:
             raise ConfigError("cooldown.max 不能小于 cooldown.base")
+        if cfg.rps_pause < 0:
+            raise ConfigError("cooldown.rps_pause 不能为负")
+        if cfg.tpm_base <= 0:
+            raise ConfigError("cooldown.tpm_base 必须 > 0")
+        if cfg.tpm_factor < 1:
+            raise ConfigError("cooldown.tpm_factor 必须 >= 1")
+        if cfg.tpm_max < cfg.tpm_base:
+            raise ConfigError("cooldown.tpm_max 不能小于 cooldown.tpm_base")
         return cfg
-
-    def for_attempt(self, attempt: int, rng: Any = None) -> float:
-        """按第 N 次连续 429 计算冷却秒数（含抖动）。"""
-        attempt = max(1, int(attempt))
-        delay = min(self.base * (self.factor ** (attempt - 1)), self.max)
-        if self.jitter and rng is not None:
-            delay += rng.uniform(0.0, delay * self.jitter)
-        return delay
-
-
-@dataclass
-class FlashLiteExchangeConfig:
-    """智能一换一：套餐耗尽时烧推广池积分换通用池额度。
-
-    有的上游（如商汤日日新）一个账号有两套积分池：通用池 + 推广期模型的
-    独立池（如 sensenova-6.8-flash-lite），官方活动期间烧 1 积分推广池
-    可换 1 积分通用池。开启后：某账号因“套餐额度耗尽”进入冷却的那一刻，
-    网关自动用该账号的 Key 并发调用推广池模型（长文 + 大图），推动额度
-    按活动规则回补，而不是干等恢复窗口。
-
-    Attributes:
-        enabled: 总开关。
-        model: 推广池模型名。
-        concurrency: 每轮并发烧点请求数。
-        requests_per_trigger: 一次触发会话（冷却窗口内）的总请求数上限；
-            触发后会持续烧到通用池回补 / 冷却到期 / 到上限为止。
-        min_interval_s: 同一账号两次触发之间的最小间隔（防止连续触发螺旋）。
-        long_text_max_tokens: 长文请求的 max_tokens。
-        long_text_prompt: 长文请求使用的提示词。
-        image_enabled: 是否交替发送带图的请求（视觉输入烧得更多）。
-        image_size: 生成的噪声大图边长（像素，纯标准库即时生成）。
-        multi_image_count: 每个带图请求附带几张图片（1~9）。
-        max_workers: 全局最多同时进行的烧点任务数（账号级任务，不是请求）。
-        yield_to_serve: 服务优先——有用户请求在途时烧点主动让路，避免拖慢首字延迟。
-        min_available_mb: 可用内存低于此值（MB）时暂停/跳过烧点；0 = 不检查。
-    """
-
-    enabled: bool = False
-    model: str = "sensenova-6.8-flash-lite"
-    concurrency: int = 24
-    requests_per_trigger: int = 32
-    min_interval_s: float = 300.0
-    long_text_max_tokens: int = 4096
-    long_text_prompt: str = (
-        "请写一篇结构完整、细节丰富的深度综述文章，题目为《人工智能基础设施的演进："
-        "从单机推理到全球调度》，包含引言、三个主体章节和总结，不少于1500字。"
-    )
-    image_enabled: bool = True
-    image_size: int = 512
-    multi_image_count: int = 3
-    max_workers: int = 8
-    yield_to_serve: bool = True
-    min_available_mb: float = 300.0
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any] | None) -> "FlashLiteExchangeConfig":
-        data = dict(data or {})
-        unknown = set(data) - set(cls.__dataclass_fields__)
-        if unknown:
-            raise ConfigError(f"flash_lite_exchange 存在未知字段: {sorted(unknown)}")
-        cfg = cls(**data)
-        if not (1 <= cfg.concurrency <= 64):
-            raise ConfigError("flash_lite_exchange.concurrency 需在 1~64 之间")
-        if not (1 <= cfg.requests_per_trigger <= 2048):
-            raise ConfigError("flash_lite_exchange.requests_per_trigger 需在 1~2048 之间")
-        if cfg.min_interval_s < 0:
-            raise ConfigError("flash_lite_exchange.min_interval_s 不能为负")
-        if cfg.long_text_max_tokens < 16:
-            raise ConfigError("flash_lite_exchange.long_text_max_tokens 太小")
-        if not (16 <= cfg.image_size <= 4096):
-            raise ConfigError("flash_lite_exchange.image_size 需在 16~4096 之间")
-        if not (1 <= cfg.multi_image_count <= 9):
-            raise ConfigError("flash_lite_exchange.multi_image_count 需在 1~9 之间")
-        if cfg.max_workers < 1:
-            raise ConfigError("flash_lite_exchange.max_workers 必须 >= 1")
-        return cfg
-
 
 @dataclass
 class ModelFilterConfig:
     """模型可用过滤（白名单）：只允许列出的模型被使用。
 
-    有些上游会在 ``/v1/models`` 里列出实际几乎跑不通的模型（实测商汤的
-    ``deepseek-v4.1-flash`` 就经常不可用）。旧版用 ``hidden`` 把它们"藏掉"，
-    但只影响清单展示、不拦显式请求；现在改成 ``available`` **白名单**：
+    有些上游会在 ``/v1/models`` 里列出实际跑不通的模型。``available`` 是
+    **白名单**：
 
     - 搭配进 ``available`` 后，**控制台选择器、网关透传的 ``/v1/models`` 只列出它们**；
     - 路由层对点名未列出模型（或未点名但默认模型不在白名单）的请求
@@ -245,7 +181,7 @@ class ModelFilterConfig:
 
     Attributes:
         available: 可用模型名列表，空列表 = 全部可用；支持 ``*`` 通配
-            （如 ``deepseek-v4.1-*``）。
+            （如 ``sensenova-*``）。
     """
 
     available: list[str] = field(default_factory=list)
@@ -256,18 +192,13 @@ class ModelFilterConfig:
             return cls()
         if not isinstance(data, Mapping):
             raise ConfigError("model_filter 必须是对象")
-        unknown = set(data) - set(cls.__dataclass_fields__) - {"hidden"}
+        unknown = set(data) - set(cls.__dataclass_fields__)
         if unknown:
             raise ConfigError(f"model_filter 存在未知字段: {sorted(unknown)}")
-        if "hidden" in data and "available" not in data:
-            # 兼容旧版 model_filter.hidden：语义与 available 相反（黑名单 vs 白名单），
-            # 无法安全转换，直接忽略并当作"不限制"，避免旧配置一启动就 400。
-            raw: Any = []
-        else:
-            raw = data.get("available") or []
+        raw: Any = data.get("available") or []
         key = "available"
         if isinstance(raw, str):
-            raise ConfigError(f"model_filter.{key} 必须是数组，例如 [\"deepseek-v4.1-flash\"]")
+            raise ConfigError(f"model_filter.{key} 必须是数组，例如 [\"deepseek-flash\"]")
         if not isinstance(raw, (list, tuple)):
             raise ConfigError(f"model_filter.{key} 必须是数组")
         available: list[str] = []
@@ -306,6 +237,9 @@ class AccountConfig:
     name: str
     api_keys: list[str] = field(default_factory=list)
     rpm_limit: int | None = None
+    # 账号级每秒请求上限（本地令牌桶）。2026-12-24 实测商汤约 5 req/s/账号，
+    # 超过会立刻返回 429 rps exhausted；留空表示不做本地 RPS 限制。
+    rps_limit: int | None = None
     max_concurrency: int = 16
     weight: float = 1.0
     tags: list[str] = field(default_factory=list)
@@ -317,6 +251,8 @@ class AccountConfig:
         # 空池请求会在 KeyPool.acquire 抛出友好错误（"Key 池为空"）。
         if self.rpm_limit is not None and self.rpm_limit <= 0:
             raise ConfigError(f"账号 {self.name} 的 rpm_limit 必须 > 0 或留空")
+        if self.rps_limit is not None and self.rps_limit <= 0:
+            raise ConfigError(f"账号 {self.name} 的 rps_limit 必须 > 0 或留空")
         if self.max_concurrency <= 0:
             raise ConfigError(f"账号 {self.name} 的 max_concurrency 必须 > 0")
         if self.weight <= 0:
@@ -331,7 +267,7 @@ class AccountConfig:
         if isinstance(keys, str):
             keys = [keys]
         name = data.pop("name", None) or "default"
-        known = {"rpm_limit", "max_concurrency", "weight", "tags"}
+        known = {"rpm_limit", "rps_limit", "max_concurrency", "weight", "tags"}
         unknown = set(data) - known
         if unknown:
             raise ConfigError(f"账号 {name} 存在未知字段: {sorted(unknown)}")
@@ -347,7 +283,7 @@ class Config:
     # 必须是上游 /v1/models 里真实存在的模型名。写错会在运行时报 404 model is not found，
     # 而且因为是流式（已经发过 200），错误只能以 SSE error 事件的形式出现，不好排查。
     # 以 GET /v1/models 的返回为准，或用控制台切换。
-    default_model: str = "deepseek-v4-flash"
+    default_model: str = "deepseek-flash"
     accounts: list[AccountConfig] = field(default_factory=list)
 
     # 重试与超时
@@ -374,11 +310,8 @@ class Config:
     rate_control: RateControlConfig = field(default_factory=RateControlConfig)
 
     # 调度
-    strategy: str = "round_robin"
+    strategy: str = "adaptive"
     cooldown: CooldownConfig = field(default_factory=CooldownConfig)
-
-    # 智能一换一（套餐耗尽时烧推广池换通用池）
-    flash_lite_exchange: FlashLiteExchangeConfig = field(default_factory=FlashLiteExchangeConfig)
 
     # 可用模型白名单（空 = 全部可用；非空时只有清单里的模型能被调用，路由层真实拦截）
     model_filter: ModelFilterConfig = field(default_factory=ModelFilterConfig)
@@ -428,12 +361,11 @@ class Config:
         raw_accounts = data.pop("accounts") or []  # 空列表合法：首次运行的零 Key 配置
         cooldown = CooldownConfig.from_dict(data.pop("cooldown", None))
         rate_control = RateControlConfig.from_dict(data.pop("rate_control", None))
-        flash_lite = FlashLiteExchangeConfig.from_dict(data.pop("flash_lite_exchange", None))
         model_filter = ModelFilterConfig.from_dict(data.pop("model_filter", None))
         headers = {str(k): expand_env(str(v)) for k, v in (data.pop("extra_headers", None) or {}).items()}
         known = set(cls.__dataclass_fields__) - {
             "accounts", "cooldown", "rate_control", "extra_headers",
-            "flash_lite_exchange", "model_filter",
+            "model_filter",
         }
         unknown = set(data) - known
         if unknown:
@@ -443,7 +375,6 @@ class Config:
             accounts=accounts,
             cooldown=cooldown,
             rate_control=rate_control,
-            flash_lite_exchange=flash_lite,
             model_filter=model_filter,
             extra_headers=headers,
             **{k: expand_env(v) if isinstance(v, str) else v for k, v in data.items()},
@@ -487,6 +418,7 @@ class Config:
                     "name": a.name,
                     "api_keys": [mask_key(k) for k in a.api_keys] if mask_keys else list(a.api_keys),
                     "rpm_limit": a.rpm_limit,
+                    "rps_limit": a.rps_limit,
                     "max_concurrency": a.max_concurrency,
                     "weight": a.weight,
                 }
@@ -582,6 +514,7 @@ class ConfigStore:
         account: str | None = None,
         *,
         rpm_limit: int | None = None,
+        rps_limit: int | None = None,
         max_concurrency: int = 16,
         weight: float = 1.0,
     ) -> dict[str, Any]:
@@ -607,6 +540,7 @@ class ConfigStore:
             "name": name,
             "api_keys": [key],
             "rpm_limit": rpm_limit,
+            "rps_limit": rps_limit,
             "max_concurrency": max_concurrency,
             "weight": weight,
         }
@@ -691,7 +625,7 @@ class ConfigStore:
         return converted
 
     def set_section(self, name: str, values: Mapping[str, Any]) -> dict[str, Any]:
-        """定点更新一个嵌套配置节（如 flash_lite_exchange），其余字段原样保留。"""
+        """定点更新一个嵌套配置节（如 model_filter），其余字段原样保留。"""
         if not isinstance(values, Mapping) or not values:
             raise ConfigError("set_section 需要非空的字段映射")
         section = self._raw.get(name)

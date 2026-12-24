@@ -13,7 +13,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from st_rotator.client import StRotator
 from st_rotator.config import AccountConfig, Config, ModelFilterConfig
-from st_rotator.model_policy import apply_chat_model_policy, patch_model_metadata
+from st_rotator.model_policy import apply_chat_model_policy
 from st_rotator.proxy import create_server, sanitize_chat_payload
 from st_rotator.transport import HttpClient, Request, Response
 
@@ -23,8 +23,6 @@ EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 # 预期独立于实现常量，避免实现词表写错时测试随之通过。
 EXPECTED_EFFORTS = {
     "glm-5.3": ("low", "low", "low", "low", "high", "max", "max"),
-    "glm-5.2": EFFORTS,
-    "deepseek-v4-flash": EFFORTS,
     "sensenova-6.8-flash": EFFORTS,
     "sensenova-6.8-flash-lite": EFFORTS,
     "kimi-k3": ("none", "minimal", "low", "medium", "high", "xhigh", "xhigh"),
@@ -90,26 +88,11 @@ class ModelPolicyTests(unittest.TestCase):
             payload = {"model": model, "temperature": 0.2}
             self.assertEqual(apply_chat_model_policy(payload)["temperature"], 0.2)
 
-    def test_flash_metadata_is_a_corrected_copy(self):
-        for key in ("id", "name"):
-            with self.subTest(key=key):
-                item = {key: "sensenova-6.8-flash", "context_length": 262144,
-                        "max_output_length": 32768, "extra": {"retained": True}}
-                original = copy.deepcopy(item)
-                patched = patch_model_metadata(item)
-                self.assertIsNot(patched, item)
-                self.assertEqual(item, original)
-                self.assertEqual(patched, {**original, "context_length": 1048576})
-        self.assertEqual(patch_model_metadata({"id": " SENSENOVA-6.8-FLASH "})["context_length"],
-                         1048576)
-
-    def test_lite_and_unknown_metadata_are_not_changed(self):
-        for model in ("sensenova-6.8-flash-lite", "sensenova-6.8-flash-preview", "future-model"):
+    def test_retired_models_are_no_longer_rewritten(self):
+        for model in ("glm-5.2", "deepseek-v4-flash", "deepseek-v4.1-flash"):
             with self.subTest(model=model):
-                item = {"id": model, "context_length": 262144, "extension": "保留"}
-                patched = patch_model_metadata(item)
-                self.assertIsNot(patched, item)
-                self.assertEqual(patched, item)
+                payload = {"model": model, "reasoning_effort": "xhigh", "temperature": 0.2}
+                self.assertEqual(apply_chat_model_policy(payload), payload)
 
 
 class RecordingUpstream:
@@ -118,7 +101,7 @@ class RecordingUpstream:
     def __init__(self):
         self.calls = []
         self.catalog = {"object": "list", "extension": "保留", "data": [
-            {"id": "sensenova-6.8-flash", "context_length": 262144,
+            {"id": "sensenova-6.8-flash", "context_length": 1048576,
              "max_output_length": 32768, "extension": "保留"},
             {"id": "sensenova-6.8-flash-lite", "context_length": 262144},
             {"id": "future-model", "context_length": 12345},
@@ -211,7 +194,7 @@ class ClientPolicyTests(unittest.TestCase):
         self.rotator.request("responses", json_body=body)
         self.assertEqual(self.upstream.calls[-1][1], body)
 
-    def test_console_catalog_patches_flash_without_mutating_upstream(self):
+    def test_console_catalog_preserves_current_upstream_metadata(self):
         original = copy.deepcopy(self.upstream.catalog)
         catalog = self.rotator.available_models(refresh=True)
         self.assertEqual(catalog["error"], "")

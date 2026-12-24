@@ -78,9 +78,10 @@ def main() -> int:
     hdr_key = {"x-api-key": GATEWAY_TOKEN, "content-type": "application/json",
                "anthropic-version": "2023-06-01"}
     hdr_bearer = {"Authorization": f"Bearer {GATEWAY_TOKEN}", "content-type": "application/json"}
-    # 注意 max_tokens 要给够：deepseek-v4-flash 是推理模型，thinking 与 text
+    # 注意 max_tokens 要给够：当前默认推理模型 thinking 与 text
     # 共用 max_tokens 预算，太小会只返回 thinking 块而没有 text 块。
-    msg = {"model": "deepseek-v4-flash", "max_tokens": 600,
+    model = cfg.default_model
+    msg = {"model": model, "max_tokens": 600,
            "messages": [{"role": "user", "content": "用三个字回答"}]}
 
     print("[1] 非流式（x-api-key）")
@@ -133,7 +134,7 @@ def main() -> int:
     check("错误体是 Anthropic 形状", shape_ok, body[:160])
 
     print("\n[6] 清洗：assistant.content=null（上游本会 400）")
-    dirty = {"model": "deepseek-v4-flash", "max_tokens": 32,
+    dirty = {"model": model, "max_tokens": 32,
              "messages": [{"role": "user", "content": "hi"},
                           {"role": "assistant", "content": None}]}
     st, body = post(port, "/anthropic/v1/messages", dirty, hdr_key)
@@ -169,7 +170,7 @@ def main() -> int:
 
     print("\n[8] OpenAI /v1 通道不受影响")
     st, body = post(port, "/v1/chat/completions",
-                    {"model": "deepseek-v4-flash",
+                    {"model": model,
                      "messages": [{"role": "user", "content": "hi"}], "max_tokens": 32},
                     {"Authorization": f"Bearer {GATEWAY_TOKEN}", "content-type": "application/json"})
     check("仍返回 200", st == 200, f"{st} {body[:160]}")

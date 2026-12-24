@@ -1,7 +1,9 @@
 """商汤逐模型兼容策略：仅修正已验证的问题，不改变未知模型的请求。
 
-规则同步自 dsh-sensenova-pool 的 a302915 / 44cf33c（2026-11-17）。
-OpenAI 聊天参数与 Anthropic thinking 语义不同，本模块不处理后者。
+2026-12-24 按当前 /models 清单清理：已下线的 glm-5.2 / deepseek-v4-flash
+不再保留策略；sensenova-6.8-flash 的上游上下文元数据已修正为 1048576，
+原先的本地覆盖也一并移除。OpenAI 聊天参数与 Anthropic thinking 语义不同，
+本模块不处理后者。
 """
 from __future__ import annotations
 
@@ -10,8 +12,6 @@ from typing import Any
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 MODEL_REASONING_EFFORTS = {
     "glm-5.3": ("low", "high", "max"),
-    "glm-5.2": REASONING_EFFORTS,
-    "deepseek-v4-flash": REASONING_EFFORTS,
     "sensenova-6.8-flash": REASONING_EFFORTS,
     "sensenova-6.8-flash-lite": REASONING_EFFORTS,
     # 未确认的档位不发送；不要把某个模型的映射推广到其他模型。
@@ -46,17 +46,3 @@ def apply_chat_model_policy(payload: dict[str, Any]) -> dict[str, Any]:
     if model == "kimi-k3" and "temperature" in payload:
         payload["temperature"] = 1
     return payload
-
-
-def patch_model_metadata(item: dict[str, Any]) -> dict[str, Any]:
-    """返回目录条目的副本，保留扩展字段与未知模型的上游值。
-
-    2026-11-17 源项目实测：Flash 输入 1,047,536 tokens 仍成功，
-    约 1.05M 才失败，上限为 2²⁰；上游却报 262144。Lite 实测仍是 256K。
-    此覆盖只修元数据，不扩大真实窗口，也不改写请求的 max_tokens。
-    上游将来调整真实限制时，应复验并更新或撤销这条精确匹配规则。
-    """
-    patched = dict(item)
-    if _model_id(item.get("id") or item.get("name")) == "sensenova-6.8-flash":
-        patched["context_length"] = 1048576
-    return patched
